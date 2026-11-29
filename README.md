@@ -9,7 +9,7 @@
 - **검진 수치 판정**: 혈압, 공복혈당, 콜레스테롤 등을 국민건강보험공단 판정기준으로 평가합니다. 기준값은 코드가 아니라 `backend/app/data/nhis_criteria.json`에 있으며, 서류에 적힌 판정과 다르면 차이를 알려 줍니다.
 - **근거 기반 답변 (RAG)**: `backend/knowledge_base/`의 문서를 Chroma(langchain-chroma)에 인덱싱해 근거와 함께 답변합니다. 관련도가 낮은 검색 결과는 버립니다(`RAG_MIN_SCORE`). `04_kcd_disease_codes_sample.md`, `05_plain_language_terms_sample.md`, `06_medical_document_guide.md`는 샘플이며, 서비스 전에 KCD 원문·의학용어집으로 교체·확장해야 합니다. 사전형 항목은 `## 공식명 | 별칭, 별칭 | 코드` 제목줄 형식을 따라야 정확 조회되며, `- 쉬운 말:`, `- 진료과:` 같은 줄이 해설과 진료과 추천에 쓰입니다.
 - **LangGraph 에이전트**: 요청 의도를 분류(버튼 → LLM 분류 → 키워드 순)하여 수치 판정 → 코드·용어·근거 조회 → 정책 검색 → 해설 → 병원 검색 → 리포트 생성 순으로 처리합니다.
-- **공공 정책·병원 검색**: 정책은 RAG 문서와 DuckDuckGo 검색, 병원은 카카오 로컬 API(`KAKAO_REST_API_KEY`)로 조회합니다. 질병관리청 공식 건강정보는 `KDCA_API_KEY`로 가져옵니다. 임의로 만든 병원·정책 정보는 없으며, 조회에 실패하면 실패했다고 안내합니다.
+- **공공 정책·병원 검색**: 정책은 RAG 문서와 DuckDuckGo를 활용하여 검색하고, 병원은 진료과와 지역명을 바탕으로 DuckDuckGo 인터넷 검색을 수행합니다. 질병관리청 공식 건강정보는 `KDCA_API_KEY`로 가져옵니다. 임의로 만든 병원·정책 정보는 없으며, 조회에 실패하면 실패했다고 안내합니다.
 - **리포트 내보내기**: Word(.docx), PDF, 요약 카드 이미지(.png)로 저장합니다. 결과물은 `backend/generated_reports/`에 생성됩니다. 한글 폰트는 `MEDIHAN_FONT_PATH`로 지정할 수 있습니다.
 - **OpenAI API 키**: 서류 해설에는 키가 필요합니다. 키가 없으면 해설을 지어내지 않고 코드·용어·판정 조회 결과와 마스킹된 인식 원문만 보여 줍니다. 웹 UI 상단에서 키를 입력할 수 있습니다.
 
@@ -56,7 +56,7 @@ medihan/
                            · rag_service(PDF 벡터 검색) · kdca_rag(질병관리청 공식 링크)
      → policy_search_node ─ 확진검사 등 지원 제도 조회 (정책 질문이거나 확진검사 대상일 때)
      → chat_summary_node ─ LCEL(prompt | LLM | parser)로 "핵심 요약 → 상세 설명" 생성
-     → premium_hospital_node ─ hospital_search(카카오) / premium_report_node ─ report_exporter(docx·pdf·png)
+     → premium_hospital_node ─ hospital_search(DuckDuckGo 웹 검색) / premium_report_node ─ report_exporter(docx·pdf·png)
 
 [결과] 프런트 DocumentResultViewer · HospitalFinder · App.jsx(채팅) / GET /api/download 로 리포트 다운로드
 ```
