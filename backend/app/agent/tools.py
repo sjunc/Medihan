@@ -88,7 +88,8 @@ def recommend_specialist_hospitals_tool(
     departments_csv: str,
     location: str,
 ) -> str:
-    """카카오 로컬 API에서 해당 지역의 의료기관을 조회한다."""
+    """지역명과 진료과를 이용해 DuckDuckGo에서 병원 관련 인터넷 검색을 수행합니다."""
+
     departments = [
         dept.strip()
         for dept in departments_csv.split(",")
@@ -108,14 +109,13 @@ def recommend_specialist_hospitals_tool(
             "recommended_departments": departments,
             "hospitals": [],
             "notice": str(exc),
-            "provider": "kakao_local",
+            "provider": "duckduckgo",
         }
 
     return json.dumps(
         result,
         ensure_ascii=False,
     )
-
 
 @tool
 def generate_multi_format_report_tool(report_payload_json: str) -> str:

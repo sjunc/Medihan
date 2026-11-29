@@ -62,6 +62,13 @@ export default function App() {
 
   // 문서 업로드 & 마스킹 상태
   const [uploadedFile, setUploadedFile] = useState(null)
+
+  // 자동 마스킹된 페이지를 수동 편집기에 전달.
+  const [automaticBase, setAutomaticBase] = useState(null)
+
+  // 실제 파일에 이미 적용된 페이지별 마스킹 개수.
+  const [fileMaskCounts, setFileMaskCounts] = useState([])
+
   const [maskOptions, setMaskOptions] = useState({
     mask_name: true,
     mask_rrn: true,
@@ -69,10 +76,10 @@ export default function App() {
     mask_contact: true,
   })
   const [preprocessResult, setPreprocessResult] = useState(null)
-const [viewMode, setViewMode] = useState('masked')
-const [preprocessing, setPreprocessing] = useState(false)
-const [zoomImageOpen, setZoomImageOpen] = useState(false)
-const [remaskRequestToken, setRemaskRequestToken] = useState(0)
+  const [viewMode, setViewMode] = useState('masked')
+  const [preprocessing, setPreprocessing] = useState(false)
+  const [zoomImageOpen, setZoomImageOpen] = useState(false)
+  const [remaskRequestToken, setRemaskRequestToken] = useState(0)
 
   // 채팅 상태
   const [messages, setMessages] = useState([
@@ -158,38 +165,11 @@ const [remaskRequestToken, setRemaskRequestToken] = useState(0)
     }
   }
 
-  async function runPreprocess({ file = uploadedFile, options = maskOptions }) {
-    if (!file) return
-    setPreprocessing(true)
-    setErrorBanner('')
-    try {
-      const form = new FormData()
-      form.append('file', file)
-      form.append('mask_name', String(options.mask_name))
-      form.append('mask_rrn', String(options.mask_rrn))
-      form.append('mask_age', String(options.mask_age))
-      form.append('mask_contact', String(options.mask_contact))
-
-      const res = await fetch('/api/preprocess', { method: 'POST', body: form })
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        throw new Error(err.detail || '문서 인식에 실패했습니다.')
-      }
-      const data = await res.json()
-      setPreprocessResult(data)
-    } catch (err) {
-      setErrorBanner(err.message)
-    } finally {
-      setPreprocessing(false)
-    }
-  }
-
-  function handleMaskedFile(file) {
-    if (!file) return
-    // 원본이 아니라 사용자가 마스킹을 확정한 File만 저장한다.
-    setUploadedFile(file)
+  function resetDocumentResults() {
     setPreprocessResult(null)
     setViewMode('masked')
+    setZoomImageOpen(false)
+
     setLatestEvaluations([])
     setLatestRagSources([])
     setLatestSummary('')
@@ -197,19 +177,176 @@ const [remaskRequestToken, setRemaskRequestToken] = useState(0)
     setHospitals([])
     setHospitalNotice('')
     setReportFiles({})
-    runPreprocess({ file, options: maskOptions })
+  }
+
+  async function runPreprocess({
+    file = uploadedFile,
+    options = maskOptions,
+    mode = 'automatic',
+    baseCounts = fileMaskCounts,
+  } = {}) {
+    if (!file || preprocessing || chatLoading || exporting) {
+      return
+    }
+
+    const isAutomatic = mode === 'automatic'
+
+    // 수동 마스킹 확정 시 모든 자동 마스킹 옵션을 비활성화.
+    const effectiveOptions = isAutomatic
+      ? options
+      : {
+          mask_name: false,
+          mask_rrn: false,
+          mask_age: false,
+          mask_contact: false,
+        }
+
+    if (
+      isAutomatic &&
+      !Object.values(effectiveOptions).some(Boolean)
+    ) {
+      setErrorBanner(
+        '자동으로 가릴 개인정보 항목을 선택해 주세요.',
+      )
+      return
+    }
+
+    setPreprocessing(true)
+    setErrorBanner('')
+    resetDocumentResults()
+
+    try {
+      const form = new FormData()
+
+      form.append('file', file)
+
+      for (const [key, value] of Object.entries(effectiveOptions)) {
+        form.append(key, String(value))
+      }
+
+      const res = await fetch('/api/preprocess', {
+        method: 'POST',
+        body: form,
+      })
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+
+        throw new Error(
+          typeof err.detail === 'string'
+            ? err.detail
+            : '문서 인식에 실패했습니다.',
+        )
+      }
+
+      const data = await res.json()
+
+      // 기존 마스킹과 새로 적용된 마스킹 개수를 합산.
+      const resultPages = (data.pages || []).map(
+        (page, index) => ({
+          ...page,
+          masked_count:
+            (baseCounts[index] || 0) +
+            (page.masked_count || 0),
+        }),
+      )
+
+      const result = {
+        ...data,
+        pages: resultPages,
+        masked_count: resultPages.reduce(
+          (total, page) => total + page.masked_count,
+          0,
+        ),
+      }
+
+      if (isAutomatic) {
+        // 자동 마스킹된 실제 페이지 이미지 보관.
+        setAutomaticBase({
+          file,
+          pages: resultPages,
+        })
+      }
+
+      setPreprocessResult(result)
+      setViewMode('masked')
+
+    } catch (err) {
+      setPreprocessResult(null)
+
+      setErrorBanner(
+        err.message || '문서 처리 중 오류가 발생했습니다.',
+      )
+    } finally {
+      setPreprocessing(false)
+    }
+  }
+
+  function handleMaskedFile(
+    file,
+    { mode = 'attach', maskCounts = [] } = {},
+  ) {
+    if (
+      !file ||
+      preprocessing ||
+      chatLoading ||
+      exporting
+    ) return
+
+    setUploadedFile(file)
+    setAutomaticBase(null)
+    setErrorBanner('')
+    resetDocumentResults()
+
+    if (mode === 'attach') {
+      // 최초 첨부 시 서버로 전송하지 않는다.
+      setFileMaskCounts([])
+      return
+    }
+
+    if (mode === 'manual') {
+      setFileMaskCounts(maskCounts)
+
+      // 수동으로 마스킹된 파일은 OCR만 실행한다.
+      void runPreprocess({
+        file,
+        mode: 'manual',
+        baseCounts: maskCounts,
+      })
+    }
   }
 
   function handleToggleMaskOption(key) {
-    const updated = { ...maskOptions, [key]: !maskOptions[key] }
-    setMaskOptions(updated)
-    if (uploadedFile) {
-      runPreprocess({ file: uploadedFile, options: updated })
-    }
+    if (
+      preprocessing ||
+      chatLoading ||
+      exporting
+    ) return
+
+    // 체크박스를 변경해도 자동 마스킹을 실행하지 않는다.
+    setMaskOptions((previous) => ({
+      ...previous,
+      [key]: !previous[key],
+    }))
   }
 
   async function sendChat({ userMessage, actionType = 'auto' }) {
     if (chatLoading) return
+
+    if (preprocessing) {
+      setErrorBanner(
+        '문서 처리 완료 후 이용해 주세요.',
+      )
+      return
+    }
+
+    if (uploadedFile && !preprocessResult) {
+      setErrorBanner(
+        '자동 마스킹 또는 수동 마스킹을 먼저 실행해 주세요.',
+      )
+      return
+    }
+
     const trimmed = (userMessage || '').trim()
     if (!trimmed && actionType === 'auto') return
 
@@ -274,8 +411,18 @@ const [remaskRequestToken, setRemaskRequestToken] = useState(0)
       if (data.recommended_departments?.length) setRecommendedDepts(data.recommended_departments)
       if (data.assistant_reply) setLatestSummary(data.assistant_reply)
 
-      if (data.hospitals?.length) setHospitals(data.hospitals)
-      if (data.hospitals) setHospitalNotice(data.hospital_notice || '')
+      // 병원 검색 응답인 경우에만 기존 검색 결과 갱신.
+      if (data.right_panel_tab === 'hospitals') {
+        setHospitals(
+          Array.isArray(data.hospitals)
+            ? data.hospitals
+            : []
+        )
+
+        setHospitalNotice(
+          data.hospital_notice || ''
+        )
+      }
       if (data.report_files && Object.keys(data.report_files).length > 0) {
         setReportFiles(data.report_files)
       }
@@ -437,22 +584,39 @@ const [remaskRequestToken, setRemaskRequestToken] = useState(0)
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
-                  {/* 파일 업로드: 브라우저에서 수동 마스킹 확정 후에만 서버로 전송 */}
+            {/* 파일 첨부 */}
             <SecureDocumentUpload
               inputRef={fileInputRef}
               uploadedFileName={uploadedFile?.name}
               onFileReady={handleMaskedFile}
               reopenRequestToken={remaskRequestToken}
-              processing={preprocessing}
+              automaticBase={automaticBase}
+              processing={
+                preprocessing ||
+                chatLoading ||
+                exporting
+              }
             />
 
-            {/* 개인정보 마스킹 체크박스 */}
-            <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                <Lock className="w-3.5 h-3.5 text-slate-500" />
-                <span>개인정보 자동 가림 항목</span>
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
+            {/* 개인정보 자동 가림 항목 드롭다운 */}
+            <details className="rounded-xl border border-slate-200 bg-slate-50">
+
+              <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-3 select-none">
+                <Lock className="h-3.5 w-3.5 text-slate-500" />
+
+                <span className="flex-1 text-xs font-bold text-slate-700">
+                  개인정보 자동 가림 항목
+                </span>
+
+                <span className="rounded-md bg-sky-100 px-2 py-1 text-[10px] font-semibold text-sky-800">
+                  {Object.values(maskOptions).filter(Boolean).length}개 선택
+                </span>
+
+                <ChevronDown className="h-4 w-4 text-slate-500" />
+              </summary>
+
+              <div className="space-y-2 border-t border-slate-200 p-3">
+
                 {[
                   { key: 'mask_name', label: '이름' },
                   { key: 'mask_rrn', label: '주민등록번호' },
@@ -461,19 +625,103 @@ const [remaskRequestToken, setRemaskRequestToken] = useState(0)
                 ].map((opt) => (
                   <label
                     key={opt.key}
-                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 cursor-pointer hover:border-sky-400"
+                    className={`flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 ${
+                      preprocessing || chatLoading || exporting
+                        ? 'cursor-not-allowed opacity-50'
+                        : 'cursor-pointer hover:border-sky-400'
+                    }`}
                   >
                     <input
                       type="checkbox"
                       checked={maskOptions[opt.key]}
-                      onChange={() => handleToggleMaskOption(opt.key)}
+                      disabled={
+                        preprocessing ||
+                        chatLoading ||
+                        exporting
+                      }
+                      onChange={() =>
+                        handleToggleMaskOption(opt.key)
+                      }
                       className="rounded text-sky-700 focus:ring-sky-600"
                     />
-                    <span className="text-xs text-slate-700">{opt.label}</span>
+
+                    <span className="text-xs text-slate-700">
+                      {opt.label}
+                    </span>
                   </label>
                 ))}
+
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  선택한 항목은 자동 마스킹 버튼을
+                  눌렀을 때 적용됩니다.
+                </p>
+
               </div>
+            </details>
+
+            {/* 자동 / 수동 마스킹 버튼 */}
+            <div className="grid grid-cols-2 gap-2">
+
+              <button
+                type="button"
+                disabled={
+                  !uploadedFile ||
+                  preprocessing ||
+                  chatLoading ||
+                  exporting ||
+                  !Object.values(maskOptions).some(Boolean)
+                }
+                onClick={() => {
+                  void runPreprocess({
+                    mode: 'automatic',
+                  })
+                }}
+                className="flex items-center justify-center gap-1.5 rounded-lg bg-sky-700 px-3 py-2.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {preprocessing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <ShieldCheck className="h-4 w-4" />
+                )}
+
+                자동 마스킹
+              </button>
+
+              <button
+                type="button"
+                disabled={
+                  !uploadedFile ||
+                  preprocessing ||
+                  chatLoading ||
+                  exporting
+                }
+                onClick={() => {
+                  setRemaskRequestToken(
+                    (value) => value + 1,
+                  )
+                }}
+                className="flex items-center justify-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2.5 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <FileImage className="h-4 w-4" />
+                수동 마스킹
+              </button>
+
             </div>
+
+            {/* 첨부 및 처리 상태 */}
+            {uploadedFile && !preprocessResult && !preprocessing && (
+              <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] leading-relaxed text-sky-800">
+                파일이 첨부되었습니다.
+                자동 마스킹 또는 수동 마스킹을 실행해 주세요.
+              </div>
+            )}
+
+            {preprocessResult && !preprocessing && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] leading-relaxed text-emerald-800">
+                문서 처리가 완료되었습니다.
+                개인정보가 모두 가려졌는지 확인해 주세요.
+              </div>
+            )}
 
             {/* 이미지 비교 프리뷰: 다중 페이지 지원 */}
             <DocumentResultViewer
@@ -484,9 +732,18 @@ const [remaskRequestToken, setRemaskRequestToken] = useState(0)
               zoomOpen={zoomImageOpen}
               onChangeZoomOpen={setZoomImageOpen}
               fallbackImageSrc={activeImageSrc}
-              onRemask={() => {
-                setRemaskRequestToken((value) => value + 1)
-              }}
+              onRemask={
+                uploadedFile &&
+                !preprocessing &&
+                !chatLoading &&
+                !exporting
+                  ? () => {
+                      setRemaskRequestToken(
+                        (value) => value + 1,
+                      )
+                    }
+                  : undefined
+              }
             />
 
             {/* 인식된 건강검진 수치 */}

@@ -6,6 +6,7 @@ import textwrap
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
+from xml.sax.saxutils import escape
 
 from docx import Document
 from docx.shared import Inches, Pt, RGBColor
@@ -108,12 +109,36 @@ def generate_word_report(payload: Dict[str, Any], out_path: Path) -> Path:
             p.add_run(f"({src.get('source', '')})")
 
     hospitals: List[Dict[str, Any]] = payload.get("hospitals", [])
+
     if hospitals:
-        doc.add_heading("4. 병원 검색 결과", level=1)
+        doc.add_heading("4. 병원 관련 인터넷 검색 결과", level=1)
+
+        doc.add_paragraph(
+            "인터넷 검색 결과이며 의료기관의 "
+            "진료 가능 여부를 보증하지 않습니다."
+        )
+
         for hosp in hospitals:
+            title = hosp.get("title") or hosp.get("name", "")
+
             p = doc.add_paragraph(style="List Bullet")
-            p.add_run(f"[{hosp.get('department', '')}] {hosp.get('name', '')}").bold = True
-            p.add_run(f" - {hosp.get('address', '')} / {hosp.get('reason', '')}")
+
+            p.add_run(
+                f"[{hosp.get('department', '')}] {title}"
+            ).bold = True
+
+            if hosp.get("snippet"):
+                doc.add_paragraph(hosp["snippet"])
+
+            if hosp.get("source"):
+                doc.add_paragraph(
+                    f"출처: {hosp['source']}"
+                )
+
+            if hosp.get("url"):
+                doc.add_paragraph(
+                    f"원문: {hosp['url']}"
+                )
 
     doc.add_paragraph("\n※ 본 보고서는 이해를 돕기 위한 참고 자료이며 원본 서류와 담당 의사의 설명이 우선입니다.").italic = True
     doc.save(str(out_path))
@@ -234,11 +259,63 @@ def generate_pdf_report(payload: Dict[str, Any], out_path: Path) -> Path:
             story.append(Paragraph(t, style_body))
 
     hospitals: List[Dict[str, Any]] = payload.get("hospitals", [])
+
     if hospitals:
-        story.append(Paragraph("4. 병원 검색 결과", style_h2))
+        story.append(
+            Paragraph(
+                "4. 병원 관련 인터넷 검색 결과",
+                style_h2,
+            )
+        )
+
+        story.append(
+            Paragraph(
+                "인터넷 검색 결과이며 의료기관의 "
+                "진료 가능 여부를 보증하지 않습니다.",
+                style_body,
+            )
+        )
+
         for hosp in hospitals:
-            line = f"• [{hosp.get('department', '')}] {hosp.get('name', '')} - {hosp.get('address', '')}"
-            story.append(Paragraph(line.replace("&", "&amp;"), style_body))
+            title = hosp.get("title") or hosp.get("name", "")
+
+            line = (
+                f"• [{hosp.get('department', '')}] "
+                f"{title}"
+            )
+
+            story.append(
+                Paragraph(
+                    escape(line),
+                    style_body,
+                )
+            )
+
+            if hosp.get("snippet"):
+                story.append(
+                    Paragraph(
+                        escape(str(hosp["snippet"])),
+                        style_body,
+                    )
+                )
+
+            if hosp.get("source"):
+                story.append(
+                    Paragraph(
+                        escape(f"출처: {hosp['source']}"),
+                        style_body,
+                    )
+                )
+
+            if hosp.get("url"):
+                story.append(
+                    Paragraph(
+                        escape(f"원문: {hosp['url']}"),
+                        style_body,
+                    )
+                )
+
+            story.append(Spacer(1, 6))
 
     doc.build(story)
     return out_path

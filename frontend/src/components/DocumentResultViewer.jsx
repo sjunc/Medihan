@@ -166,10 +166,10 @@ export default function DocumentResultViewer({
               type="button"
               onClick={onRemask}
               className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-semibold text-sky-800 hover:bg-sky-100"
-              title="원본 문서의 마스킹을 다시 편집"
+              title="수동 마스킹 및 페이지 회전"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              마스킹 다시하기
+              수동 마스킹
             </button>
           )}
 

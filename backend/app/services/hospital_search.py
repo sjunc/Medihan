@@ -1,23 +1,24 @@
-"""카카오 로컬 API 기반 병원 장소 검색.
+"""DuckDuckGo 기반 병원 관련 인터넷 검색 서비스.
 
-실제 장소 검색은 병원 카테고리 HP8로 제한한다.
-의료문서 원문과 환자정보를 카카오 서버에 전송하지 않는다.
+지역명과 진료과를 결합하여 검색한다.
+검색 결과에 존재하지 않는 병원 정보는 생성하지 않는다.
+의료문서 원문과 환자의 검진 수치는 전송하지 않는다.
 """
 
 from __future__ import annotations
 
-import json
-import math
-import os
+import hashlib
+import logging
 import re
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
-KAKAO_SEARCH_URL = (
-    "https://dapi.kakao.com/v2/local/search/keyword.json"
-)
-MAX_RESPONSE_BYTES = 512 * 1024
+from duckduckgo_search import DDGS
+
+
+logger = logging.getLogger(__name__)
+
+PROVIDER = "duckduckgo"
+SOURCE = "DuckDuckGo 웹 검색"
 
 
 class HospitalSearchError(Exception):
@@ -31,103 +32,92 @@ class HospitalSearchError(Exception):
 
 
 def _department(value: str) -> str:
-    """진료과 표기의 설명 괄호를 제외해 검색어로 변환한다."""
+    """진료과 표기를 검색에 적합한 문자열로 변환한다."""
+
     clean = re.sub(
         r"\([^)]*\)",
         "",
         str(value or ""),
     )
+
     clean = re.sub(
         r"[^0-9A-Za-z가-힣\s]",
         " ",
         clean,
     )
+
     return " ".join(clean.split())[:40]
 
 
-def _search_kakao(
-    query: str,
-    key: str,
-    *,
-    latitude: float | None,
-    longitude: float | None,
-    radius: int,
-) -> list[dict]:
-    params: dict[str, str | int] = {
-        "query": query,
-        "category_group_code": "HP8",
-        "size": 15,
-        "page": 1,
-    }
+def _clean_text(value: str, max_length: int) -> str:
+    """검색 결과의 불필요한 공백을 정리한다."""
 
-    if latitude is not None and longitude is not None:
-        params.update({
-            "x": f"{longitude:.6f}",
-            "y": f"{latitude:.6f}",
-            "radius": radius,
-            "sort": "distance",
-        })
+    return " ".join(
+        str(value or "").split()
+    )[:max_length]
 
-    request = Request(
-        f"{KAKAO_SEARCH_URL}?{urlencode(params)}",
-        headers={
-            "Authorization": f"KakaoAK {key}",
-            "Accept": "application/json",
-        },
-        method="GET",
-    )
+
+def _valid_url(value: str) -> str:
+    """HTTP 또는 HTTPS 검색 결과 링크만 허용한다."""
+
+    url = str(value or "").strip()
+
+    if not url or len(url) > 2048:
+        return ""
+
+    if any(char.isspace() for char in url):
+        return ""
 
     try:
-        with urlopen(request, timeout=10) as response:
-            raw = response.read(
-                MAX_RESPONSE_BYTES + 1
-            )
+        parsed = urlsplit(url)
 
-    except HTTPError as exc:
-        if exc.code in (401, 403):
-            raise HospitalSearchError(
-                "카카오 REST API 키 또는 "
-                "로컬 API 권한을 확인하세요.",
-                503,
-            ) from None
+        if parsed.scheme not in ("http", "https"):
+            return ""
 
-        if exc.code == 429:
-            raise HospitalSearchError(
-                "카카오 장소 검색 요청 한도에 도달했습니다. "
-                "잠시 후 다시 검색하세요.",
-                503,
-            ) from None
+        if not parsed.hostname:
+            return ""
 
-        raise HospitalSearchError(
-            f"카카오 장소 검색 HTTP {exc.code} 오류"
-        ) from None
+        if parsed.username or parsed.password:
+            return ""
 
-    except (URLError, TimeoutError, OSError):
-        raise HospitalSearchError(
-            "카카오 장소 검색 서버에 연결하지 못했습니다."
-        ) from None
+        return url
 
-    if len(raw) > MAX_RESPONSE_BYTES:
-        raise HospitalSearchError(
-            "장소 검색 응답 크기가 허용 범위를 "
-            "초과했습니다."
+    except ValueError:
+        return ""
+
+
+def _search_web(
+    query: str,
+    max_results: int = 10,
+) -> list[dict]:
+    """DuckDuckGo 검색 결과를 실제로 조회한다."""
+
+    try:
+        results = []
+
+        with DDGS() as ddgs:
+            for result in ddgs.text(
+                query,
+                region="kr-kr",
+                safesearch="moderate",
+                max_results=max_results,
+            ):
+                if isinstance(result, dict):
+                    results.append(result)
+
+        return results
+
+    except Exception as exc:
+        # 검색어 또는 의료 개인정보는 로그에 기록하지 않는다.
+        logger.warning(
+            "Hospital web search failed: %s",
+            type(exc).__name__,
         )
 
-    try:
-        result = json.loads(raw)
-        documents = result["documents"]
-
-        if not isinstance(documents, list):
-            raise TypeError(
-                "documents must be list"
-            )
-
-        return documents
-
-    except (ValueError, KeyError, TypeError):
         raise HospitalSearchError(
-            "카카오 장소 검색 응답 형식이 "
-            "올바르지 않습니다."
+            "인터넷 병원 검색에 실패했습니다. "
+            "잠시 후 다시 검색해 주세요.",
+            503,
         ) from None
 
 
@@ -140,10 +130,13 @@ def search_hospitals(
     radius: int = 5000,
     limit: int = 10,
 ) -> dict:
-    """위치 좌표 또는 지역명으로 실제 병원 장소를 검색한다.
+    """지역명과 진료과를 이용해 병원 관련 웹페이지를 검색한다.
 
-    좌표 검색: 반경 제한 및 직선거리순 정렬.
-    지역 검색: 장소 키워드 검색으로, 거리순은 아님.
+    latitude, longitude, radius는 기존 API 호출과의
+    호환성을 위해 유지하지만 검색에는 사용하지 않는다.
+
+    반환되는 항목은 검증된 개별 의료기관 목록이 아닌
+    실제 인터넷 검색 결과이다.
     """
 
     depts = list(
@@ -158,37 +151,7 @@ def search_hospitals(
         )
     )[:2]
 
-    region = " ".join(
-        str(location or "").split()
-    )[:70]
-
-    has_lat = latitude is not None
-    has_lon = longitude is not None
-
-    if has_lat != has_lon:
-        raise HospitalSearchError(
-            "위도와 경도를 함께 입력해야 합니다.",
-            400,
-        )
-
-    nearby = has_lat and has_lon
-
-    if nearby:
-        if (
-            not math.isfinite(latitude)
-            or not math.isfinite(longitude)
-            or not -90 <= latitude <= 90
-            or not -180 <= longitude <= 180
-        ):
-            raise HospitalSearchError(
-                "위도 또는 경도 값이 올바르지 않습니다.",
-                400,
-            )
-
-    safe_radius = max(
-        500,
-        min(int(radius), 20000),
-    )
+    region = _clean_text(location, 70)
 
     max_results = max(
         1,
@@ -196,23 +159,11 @@ def search_hospitals(
     )
 
     response = {
-        "location": (
-            "현재 위치 기준"
-            if nearby
-            else region
-        ),
+        "location": region,
         "recommended_departments": depts,
-        "mode": (
-            "nearby"
-            if nearby
-            else "region"
-        ),
-        "provider": "kakao_local",
-        "radius_m": (
-            safe_radius
-            if nearby
-            else None
-        ),
+        "mode": "region",
+        "provider": PROVIDER,
+        "radius_m": None,
         "hospitals": [],
         "notice": "",
     }
@@ -223,126 +174,114 @@ def search_hospitals(
         )
         return response
 
-    if not nearby and not region:
+    if not region:
         response["notice"] = (
-            "현재 위치를 허용하거나 "
-            "검색할 지역을 입력해 주세요."
+            "검색할 지역명을 입력해 주세요. "
+            "인터넷 검색은 GPS 좌표를 지원하지 않습니다."
         )
         return response
 
-    api_key = os.getenv(
-        "KAKAO_REST_API_KEY",
-        "",
-    ).strip()
+    records: dict[str, dict] = {}
 
-    if not api_key:
+    failed_searches = 0
+
+    for dept in depts:
+        query = f"{region} {dept} 병원 의원"
+
+        try:
+            web_results = _search_web(
+                query,
+                max_results=max_results,
+            )
+
+        except HospitalSearchError:
+            failed_searches += 1
+            continue
+
+        for result in web_results:
+            title = _clean_text(
+                result.get("title", ""),
+                200,
+            )
+
+            snippet = _clean_text(
+                result.get("body", ""),
+                600,
+            )
+
+            url = _valid_url(
+                result.get("href", "")
+            )
+
+            if not title or not url:
+                continue
+
+            # 동일한 URL의 중복 등록 방지.
+            if url in records:
+                continue
+
+            result_id = hashlib.sha256(
+                url.encode("utf-8")
+            ).hexdigest()[:20]
+
+            domain = urlsplit(url).hostname or ""
+
+            records[url] = {
+                "id": f"web::{result_id}",
+
+                # 기존 프런트 및 보고서 구조 호환.
+                # name에는 병원명이 아닌 검색 결과 제목을 넣는다.
+                "name": title,
+                "title": title,
+
+                "department": dept,
+                "address": "",
+                "phone": "",
+                "distance_m": None,
+
+                "category": "병원 관련 웹 검색",
+                "url": url,
+                "snippet": snippet,
+                "domain": domain,
+
+                "reason": (
+                    f"'{region} {dept}' 검색어로 "
+                    "조회된 인터넷 검색 결과입니다."
+                ),
+
+                "source": SOURCE,
+            }
+
+    # 모든 검색 요청에 실패한 경우.
+    if failed_searches == len(depts):
         raise HospitalSearchError(
-            "KAKAO_REST_API_KEY가 설정되지 않았습니다.",
+            "병원 검색 서버에 연결하지 못했습니다. "
+            "잠시 후 다시 검색해 주세요.",
             503,
         )
 
-    places: dict[str, dict] = {}
-
-    for dept in depts:
-        query = (
-            dept
-            if nearby
-            else f"{region} {dept}"
-        )
-
-        for doc in _search_kakao(
-            query,
-            api_key,
-            latitude=latitude,
-            longitude=longitude,
-            radius=safe_radius,
-        ):
-            if (
-                not isinstance(doc, dict)
-                or doc.get("category_group_code") != "HP8"
-            ):
-                continue
-
-            place_id = str(
-                doc.get("id") or ""
-            )
-
-            name = str(
-                doc.get("place_name") or ""
-            ).strip()
-
-            if (
-                not place_id.isdigit()
-                or not name
-                or place_id in places
-            ):
-                continue
-
-            raw_distance = str(
-                doc.get("distance") or ""
-            )
-
-            distance_m = (
-                int(raw_distance)
-                if nearby and raw_distance.isdigit()
-                else None
-            )
-
-            places[place_id] = {
-                "id": f"kakao::{place_id}",
-                "name": name,
-                "department": dept,
-                "address": str(
-                    doc.get("road_address_name")
-                    or doc.get("address_name")
-                    or ""
-                ),
-                "phone": str(
-                    doc.get("phone") or ""
-                ),
-                "distance_m": distance_m,
-                "category": str(
-                    doc.get("category_name") or ""
-                ),
-                "url": (
-                    "https://place.map.kakao.com/"
-                    f"{place_id}"
-                ),
-                "reason": (
-                    f"'{dept}' 검색어로 조회된 의료기관입니다. "
-                    "실제 진료과는 방문 전 확인하세요."
-                ),
-                "source": "카카오 로컬 API",
-            }
-
-    records = list(places.values())
-
-    if nearby:
-        records.sort(
-            key=lambda item: (
-                item["distance_m"] is None,
-                item["distance_m"] or 0,
-            )
-        )
-
-    response["hospitals"] = records[:max_results]
+    response["hospitals"] = list(
+        records.values()
+    )[:max_results]
 
     if not records:
         response["notice"] = (
-            "조건에 맞는 병원을 찾지 못했습니다. "
-            "지역이나 진료과를 바꿔 검색해 주세요."
+            "관련 검색 결과를 찾지 못했습니다. "
+            "지역명이나 진료과를 바꿔 검색해 주세요."
         )
-    elif nearby:
-        response["notice"] = (
-            "표시된 거리는 직선거리입니다. "
-            "진료과·운영시간·접수 가능 여부는 "
-            "병원에 직접 확인하세요."
-        )
+
     else:
         response["notice"] = (
-            "지역명 기반 검색 결과입니다. "
-            "가까운 순서는 아니며 실제 진료과·"
-            "운영시간을 확인하세요."
+            "DuckDuckGo 인터넷 검색 결과입니다. "
+            "병원 관련 소개 글이나 의료기관 목록이 "
+            "포함될 수 있습니다. "
+            "실제 위치, 진료과, 전화번호, 운영시간 및 "
+            "접수 가능 여부는 원문에서 확인해 주세요."
         )
+
+        if failed_searches:
+            response["notice"] += (
+                " 일부 진료과의 검색 요청은 실패했습니다."
+            )
 
     return response

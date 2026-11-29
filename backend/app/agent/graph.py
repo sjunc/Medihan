@@ -343,6 +343,7 @@ _SYSTEM_PROMPT = (
     "6. 서류에 적힌 판정(정상A·정상B·질환의심 등)과 수치가 있으면 그대로 따르고, [evaluations]는 같은 수치를 국민건강보험공단 기준으로 다시 판정한 값입니다. 둘이 다르면 차이를 알려 주세요. 서류에 수치가 없으면 정상 여부를 판단하지 마세요.\n"
     "7. 서류에 없는 항목은 아예 언급하지 마세요. '해당 없음', '기재되지 않음', '확인되지 않음' 같은 빈칸 채우기 문장을 쓰지 마세요.\n"
     "8. 검진 기준·제도·생활관리 설명이 필요할 때는 [medical_references]에 있는 내용만 근거로 쓰고 제목을 인용하세요. 거기에 없는 제도·금액·기관은 말하지 마세요.\n"
+    "9. 병원 추천 요청에서는 적절한 진료과와 그 이유를 설명하세요. 실제 병원 검색 결과가 없는 상태에서 병원명, 주소, 전화번호, 거리, 운영시간을 임의로 생성하지 마세요. 의료기관 검색 결과는 별도의 병원 안내 패널에서 제공되며, 해당 정보를 원문에서 확인하도록 안내하세요.\n"
 )
 
 _ANALYSIS_FORMAT = (
@@ -409,7 +410,16 @@ def _build_context_block(state: MedihanState) -> Dict[str, Any]:
             )
         ],
         "policy_references": policy_results or None,
-        "panel_action": "추천 병원 목록 준비 완료" if state.get("needs_hospital") else ("보고서 파일 생성 완료" if state.get("needs_report") else None),
+        "panel_action": (
+            "병원 관련 인터넷 검색 예정. "
+            "검색 결과는 병원 안내 패널에서 확인 가능."
+            if state.get("needs_hospital")
+            else (
+                "보고서 파일 생성 예정"
+                if state.get("needs_report")
+                else None
+            )
+        ),
     }
 
 
