@@ -354,6 +354,67 @@ export default function SecureDocumentUpload({
         })
       }
 
+      // 자동 마스킹 결과가 있으면 원본 페이지 대신
+      // 자동 마스킹된 이미지를 편집기의 기반으로 사용한다.
+      const base = previous?.automaticBase || null
+
+      if (base) {
+        const maskedPages = base.pages || []
+
+        if (maskedPages.length !== next.length) {
+          throw new Error(
+            '자동 마스킹 결과의 페이지 수가 일치하지 않습니다.',
+          )
+        }
+
+        for (let index = 0; index < next.length; index += 1) {
+          if (runRef.current !== runId) return
+
+          setBusy(
+            `${index + 1}/${next.length}페이지 자동 마스킹 결과 불러오는 중...`,
+          )
+
+          const maskedPage = maskedPages[index]
+          const maskedSrc = maskedPage?.masked_image
+
+          if (
+            maskedPage?.page !== index + 1 ||
+            typeof maskedSrc !== 'string' ||
+            !maskedSrc.startsWith('data:image/png;base64,')
+          ) {
+            throw new Error(
+              `${index + 1}페이지의 자동 마스킹 이미지가 올바르지 않습니다.`,
+            )
+          }
+
+          const image = await loadImage(maskedSrc)
+
+          if (runRef.current !== runId) return
+
+          if (
+            image.naturalWidth <= 0 ||
+            image.naturalHeight <= 0 ||
+            image.naturalWidth * image.naturalHeight > MAX_PIXELS
+          ) {
+            throw new Error(
+              '자동 마스킹 이미지의 해상도 제한을 초과했습니다.',
+            )
+          }
+
+          // PDF의 물리적인 페이지 크기는 그대로 유지한다.
+          // 화면에 표시할 이미지와 픽셀 크기만 교체한다.
+          next[index] = {
+            ...next[index],
+            url: maskedSrc,
+            width: image.naturalWidth,
+            height: image.naturalHeight,
+          }
+        }
+      }
+
+      // 현재 편집에서 사용하는 자동 마스킹 결과 보관.
+      editorBaseRef.current = base
+
       // 이전 편집 상태에서 재시작한 경우
       // 페이지별 회전 방향과 마스킹 영역을 복원.
       const restoredRotations = previous?.rotations || {}
@@ -403,15 +464,30 @@ export default function SecureDocumentUpload({
     }
   }
 
-  // 이전에 업로드했던 파일의 원본으로 재편집.
+  // 자동 마스킹 결과 또는 이전 편집 상태로 재편집.
   function reopen() {
     if (
       locked ||
       sourceFile ||
-      !committedRef.current
+      !committedRef.current ||
+      operationRef.current
     ) return
 
-    const previous = committedRef.current
+    let previous = committedRef.current
+
+    // 새로운 자동 마스킹 결과가 존재하면
+    // 해당 결과를 수동 편집기의 기반으로 사용한다.
+    if (
+      automaticBase &&
+      previous.automaticBase !== automaticBase
+    ) {
+      previous = {
+        file: automaticBase.file,
+        masks: {},
+        rotations: {},
+        automaticBase,
+      }
+    }
 
     void openFile(previous.file, previous)
   }
@@ -665,15 +741,37 @@ export default function SecureDocumentUpload({
           URL.revokeObjectURL(url)
         }, 30_000)
       } else {
-        // 재편집에 사용할 원본과 편집 정보 보관.
+        // 현재 편집기의 자동 마스킹 기반 이미지.
+        const base = editorBaseRef.current
+
+        // 기존 마스킹 개수와 추가 수동 마스킹 개수를 합산.
+        const maskCounts = pages.map(
+          (_, index) => {
+            const previousCount =
+              base?.pages?.[index]?.masked_count || 0
+
+            const manualCount =
+              (masks[index] || []).length
+
+            return previousCount + manualCount
+          },
+        )
+
+        // 재편집 시 자동 마스킹 기반 이미지와
+        // 수동 마스킹 영역 및 회전 방향을 함께 복원한다.
         committedRef.current = {
           file: sourceFile,
           masks: copyMasks(masks),
           rotations: { ...rotations },
+          automaticBase: base,
         }
 
-        // 서버에는 수정된 파일만 전송.
-        onFileReady(file)
+        // 자동·수동 마스킹이 적용된 파일을 전달한다.
+        // 서버에서는 추가 자동 마스킹 없이 OCR만 실행한다.
+        onFileReady(file, {
+          mode: 'manual',
+          maskCounts,
+        })
 
         closeEditor()
       }
@@ -718,9 +816,11 @@ export default function SecureDocumentUpload({
       rotations: {},
     }
 
-    // 수동 마스킹 모달은 열지 않는다.
-    // 백엔드에서 OCR 및 자동 마스킹을 실행한다.
-    onFileReady(file)
+    // 최초 첨부 상태만 전달한다.
+    // OCR 및 자동 마스킹은 실행하지 않는다.
+    onFileReady(file, {
+      mode: 'attach',
+    })
   }
 
   return (
@@ -784,30 +884,11 @@ export default function SecureDocumentUpload({
         </div>
 
         <p className="text-[11px] leading-relaxed text-slate-500">
-          문서를 첨부하면 Medihan 서버에서 OCR과 개인정보
-          자동 마스킹을 실행합니다.
+          {uploadedFileName
+            ? '개인정보 가림 항목과 마스킹 방식을 선택해 주세요.'
+            : '파일을 클릭하거나 드래그하여 첨부하세요.'}
         </p>
       </div>
-
-      {/* 수동 마스킹 버튼 */}
-      {committedRef.current && !sourceFile && (
-        <button
-          type="button"
-          disabled={locked}
-          onClick={reopen}
-          className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2.5 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-40"
-        >
-          <Eraser className="h-4 w-4" />
-          수동 마스킹
-        </button>
-      )}
-
-      {committedRef.current && !sourceFile && (
-        <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-          자동으로 가려지지 않은 개인정보는 수동 마스킹을
-          이용해 추가로 가릴 수 있습니다.
-        </p>
-      )}
 
       {/* 파일 첨부 오류 */}
       {!sourceFile && error && (
