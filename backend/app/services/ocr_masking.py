@@ -450,14 +450,31 @@ def process_document(
 
     ocr_items = _group_rows(ocr_items)
 
-    targets = _detect_pii_targets(ocr_items)
     mask_options = {
         "name": mask_name,
         "rrn": mask_rrn,
         "age": mask_age,
         "contact": mask_contact,
     }
-    masked_bgr, applied_items = _apply_mask_boxes(bgr, targets, mask_options)
+
+    if any(mask_options.values()):
+        # 자동 마스킹 모드.
+        # 개인정보 탐지 및 선택된 항목의 가림 처리.
+        targets = _detect_pii_targets(ocr_items)
+
+        masked_bgr, applied_items = _apply_mask_boxes(
+            bgr,
+            targets,
+            mask_options,
+        )
+
+    else:
+        # OCR 전용 모드.
+        # 수동 마스킹이 완료된 파일의 개인정보를
+        # 다시 탐지하거나 자동 마스킹하지 않는다.
+        targets = []
+        applied_items = []
+        masked_bgr = bgr
 
     # 마스킹된 칸만 플레이스홀더로 바꾸고 나머지 의료 내용은 그대로 둔다
     replacements = {
