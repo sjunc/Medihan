@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Dict, List
+from typing import Dict, List
 
+from duckduckgo_search import DDGS
 from langchain_core.tools import tool
 
 from app.services.document_facts import compute_document_facts
 from app.services.glossary_lookup import lookup_glossary
 from app.services.health_criteria import evaluate_metrics
-from app.services.kcd_lookup import lookup_kcd_codes
 from app.services.hospital_search import (
     HospitalSearchError,
     search_hospitals,
 )
+from app.services.kcd_lookup import lookup_kcd_codes
 from app.services.rag_service import RAG_SERVICE
 from app.services.report_exporter import generate_reports_bundle
 
@@ -23,8 +24,6 @@ from app.services.report_exporter import generate_reports_bundle
 def _run_web_search(query: str, max_results: int = 4) -> List[Dict[str, str]]:
     """DuckDuckGo를 통해 실시간 인터넷 검색을 수행하고 실패 시 빈 리스트를 반환한다."""
     try:
-        from duckduckgo_search import DDGS
-
         results: List[Dict[str, str]] = []
         with DDGS() as ddgs:
             for r in ddgs.text(query, region="kr-kr", safesearch="moderate", max_results=max_results):
@@ -48,11 +47,10 @@ def analyze_health_metrics_tool(metrics_json: str, gender: str = "unknown") -> s
 
 
 @tool
-def search_medical_guideline_tool(query: str, categories_csv: str = "의학기준,질병정보,의학용어,문서안내") -> str:
-    """knowledge_base 문서 기반 ChromaDB 벡터 검색으로 판정기준·질병정보·용어·서류 읽는 법을 조회합니다."""
+def search_medical_guideline_tool(query: str) -> str:
+    """knowledge_base PDF 기반 벡터 검색으로 판정기준·질병정보·생활관리 근거를 조회합니다."""
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
-    categories = [c.strip() for c in categories_csv.split(",") if c.strip()]
-    docs = RAG_SERVICE.search(query=query, category=categories or None, top_k=4, api_key=api_key)
+    docs = RAG_SERVICE.search(query=query, category=["의학기준", "질병정보"], top_k=4, api_key=api_key)
     return json.dumps(docs, ensure_ascii=False)
 
 

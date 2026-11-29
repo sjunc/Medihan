@@ -7,22 +7,16 @@ import io
 import re
 import sys
 import types
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-import pymupdf as fitz
+import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
 from app.config import first_existing_font
 
 _OCR_READER = None
-
-def get_korean_font_path() -> Optional[str]:
-    """사용 가능한 한글 폰트 파일 경로를 반환한다(MEDIHAN_FONT_PATH 환경변수로 지정 가능)."""
-    return first_existing_font()
-
 
 def _ensure_lzma_stub() -> None:
     """pyenv Python 빌드에 _lzma C 확장이 누락된 경우 torchvision/easyocr 임포트용 호환 스텁을 등록한다."""
@@ -98,11 +92,11 @@ def _image_bytes_to_bgr(file_bytes: bytes, filename: str) -> np.ndarray:
     """PDF 또는 이미지 바이트를 OpenCV BGR ndarray로 변환한다."""
     lower = filename.lower()
     if lower.endswith(".pdf"):
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        doc = pymupdf.open(stream=file_bytes, filetype="pdf")
         if len(doc) == 0:
             raise ValueError("빈 PDF 파일입니다.")
         page = doc[0]
-        pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
+        pix = page.get_pixmap(matrix=pymupdf.Matrix(2.0, 2.0))
         img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         doc.close()
         return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
@@ -329,7 +323,7 @@ def _apply_mask_boxes(
         rgb = cv2.cvtColor(masked, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(rgb)
         draw = ImageDraw.Draw(pil_img)
-        font_path = get_korean_font_path()
+        font_path = first_existing_font()
         try:
             badge_font = ImageFont.truetype(font_path, 13) if font_path else ImageFont.load_default()
         except Exception:

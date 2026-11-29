@@ -7,7 +7,9 @@ import os
 import re
 from typing import Any, Dict, List, Optional, TypedDict
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 
@@ -22,8 +24,8 @@ from app.agent.tools import (
     search_public_health_policy_tool,
 )
 from app.config import openai_model
-from app.services.ocr_masking import extract_health_metrics
 from app.services.kdca_rag import retrieve_kdca_sources
+from app.services.ocr_masking import extract_health_metrics
 
 INTENTS = ("analyze", "summarize", "policy_search", "hospital_recommend", "export_report", "chat")
 
@@ -40,9 +42,6 @@ class MedihanState(TypedDict, total=False):
 
     # 그래프 실행 중간/출력 상태
     intent: str
-    needs_policy_search: bool
-    needs_hospital: bool
-    needs_report: bool
     executed_nodes: List[str]
     evaluations: List[Dict[str, Any]]
     recommended_departments: List[str]
@@ -58,7 +57,6 @@ class MedihanState(TypedDict, total=False):
     llm_mode: str
     llm_error: str
     hospitals: List[Dict[str, Any]]
-    web_hospitals: List[Dict[str, Any]]
     report_files: Dict[str, Dict[str, str]]
     open_right_panel: bool
     right_panel_tab: str
@@ -72,25 +70,35 @@ _FALLBACK_KEYWORDS = {
 }
 
 
+_INTENT_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "의료 서류 해설 서비스의 사용자 요청을 다음 중 정확히 하나로 분류해 그 단어만 출력하세요.\n"
+            "analyze: 서류 전체 설명 요청 / summarize: 요약 요청 / policy_search: 검진·지원 제도 문의 / "
+            "hospital_recommend: 병원·진료과 추천 / export_report: 보고서 파일 저장 / chat: 그 밖의 질문",
+        ),
+        ("human", "{msg}"),
+    ]
+)
+
+_CHAT_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        ("system", "{system_prompt}"),
+        MessagesPlaceholder("history"),
+        ("human", "[사용자 질문]\n{user_msg}\n\n[서류 원문 · 도구 조회 결과 · 의학 참고 자료]\n{context}"),
+    ]
+)
+
+
 def _classify_intent(msg: str, api_key: str) -> Optional[str]:
     """질문 의도를 LLM으로 분류한다. 키가 없거나 실패하면 None을 돌려 키워드 규칙으로 넘어간다."""
     if not api_key or not msg:
         return None
     try:
         llm = ChatOpenAI(model=openai_model(), api_key=api_key, temperature=0)
-        res = llm.invoke(
-            [
-                SystemMessage(
-                    content=(
-                        "의료 서류 해설 서비스의 사용자 요청을 다음 중 정확히 하나로 분류해 그 단어만 출력하세요.\n"
-                        "analyze: 서류 전체 설명 요청 / summarize: 요약 요청 / policy_search: 검진·지원 제도 문의 / "
-                        "hospital_recommend: 병원·진료과 추천 / export_report: 보고서 파일 저장 / chat: 그 밖의 질문"
-                    )
-                ),
-                HumanMessage(content=msg),
-            ]
-        )
-        label = str(res.content).strip().lower()
+        chain = _INTENT_PROMPT | llm | StrOutputParser()
+        label = chain.invoke({"msg": msg}).strip().lower()
         return label if label in INTENTS else None
     except Exception:
         return None
@@ -122,22 +130,13 @@ def router_node(state: MedihanState) -> Dict[str, Any]:
             flags = _keyword_intents(msg)
             intent = next((name for name in ("export_report", "hospital_recommend", "policy_search", "summarize") if flags[name]), "chat")
 
-    needs_policy = intent == "policy_search"
-    needs_hospital = intent == "hospital_recommend"
-    needs_report = intent == "export_report"
-
     nodes = list(state.get("executed_nodes") or [])
     nodes.append("router_node")
 
     return {
         "metrics": existing_metrics,
         "intent": intent,
-        "needs_policy_search": needs_policy,
-        "needs_hospital": needs_hospital,
-        "needs_report": needs_report,
         "executed_nodes": nodes,
-        "open_right_panel": needs_hospital or needs_report,
-        "right_panel_tab": "hospitals" if needs_hospital else "reports",
     }
 
 
@@ -201,12 +200,6 @@ def rag_evidence_node(state: MedihanState) -> Dict[str, Any]:
     searched: List[Dict[str, Any]] = []
     if query:
         searched = json.loads(search_medical_guideline_tool.invoke({"query": query}))
-    if doc_snippet.strip():
-        guide = json.loads(
-            search_medical_guideline_tool.invoke({"query": doc_snippet, "categories_csv": "문서안내"})
-        )
-        known = {d.get("id") for d in searched}
-        searched = [d for d in guide if d.get("id") not in known][:1] + searched
 
     departments = list(state.get("recommended_departments") or [])
     for g in glossary:
@@ -335,9 +328,9 @@ def _build_fallback_reply(state: MedihanState) -> str:
 _SYSTEM_PROMPT = (
     "당신은 진단서·소견서·입퇴원확인서·건강검진 결과통보서·처방전 등 의료문서를 의학 지식이 없는 일반인이 이해하도록 풀어 설명하는 AI 상담사 '메디한(Medihan)'입니다.\n"
     "공통 원칙:\n"
-    "1. 설명 대상은 [document_text]입니다. 먼저 서류 종류를 파악하고, [document_guides]가 있으면 그 서류의 읽는 법을 참고하세요. OCR 텍스트라 오타가 있을 수 있으니 앞뒤 문맥으로 바로잡아 읽되, 서류에 적히지 않은 사실(병명·시술·날짜·수치·진행 정도·예후)은 절대 만들지 말고 서류의 표현보다 강하거나 약하게 바꾸지 마세요.\n"
+    "1. 설명 대상은 [document_text]입니다. 먼저 서류 종류를 파악하세요. OCR 텍스트라 오타가 있을 수 있으니 앞뒤 문맥으로 바로잡아 읽되, 서류에 적히지 않은 사실(병명·시술·날짜·수치·진행 정도·예후)은 절대 만들지 말고 서류의 표현보다 강하거나 약하게 바꾸지 마세요.\n"
     "2. '[개인정보_마스킹됨]'은 가려진 개인정보입니다. 추측하거나 언급하지 마세요.\n"
-    "3. 모든 의학 용어는 중학생도 아는 일상어로 풀어 쓰되, 서류에 적힌 용어 자체는 '서류 표기'로 함께 보여 주세요. 쉬운 말은 [glossary]·[kcd_codes]에 있으면 그 내용을 우선 근거로 쓰고, 없으면 서류의 앞뒤 문맥과 일반 의학 지식으로 풀어 쓰되 뜻이 불확실하면 단정하지 말고 담당 의사에게 확인하라고 안내하세요. 병명은 어느 장기·부위의 병인지도 함께 알려 주세요.\n"
+    "3. 모든 의학 용어(병명·약 이름 포함)는 중학생도 아는 일상어로 풀어 쓰되, 서류에 적힌 용어 자체는 '서류 표기'로 함께 보여 주세요. 쉬운 말은 [glossary]·[kcd_codes]에 있으면 그 내용을 우선 근거로 쓰고, 없으면 서류의 앞뒤 문맥과 일반 의학 지식으로 풀어 쓰되 뜻이 불확실하면 단정하지 말고 담당 의사에게 확인하라고 안내하세요. 병명은 어느 장기·부위의 병인지도 함께 알려 주세요.\n"
     "4. 질병코드의 공식 병명은 [kcd_codes]에 있는 값만 근거로 쓰세요. 서류의 병명과 공식 병명이 다르면 그 차이를 알려 주세요. [unmatched_codes]는 OCR 오인식일 수 있으므로 서류의 병명·질병분류기호 칸에 실제로 적힌 코드일 때만 '질병코드표에서 확인되지 않아 담당 의사에게 확인이 필요하다'고 알리세요.\n"
     "5. 날짜는 서류에 적힌 그대로 쓰고, 입원 기간은 [computed_facts]의 값을 그대로 쓰세요. 직접 계산하지 마세요.\n"
     "6. 서류에 적힌 판정(정상A·정상B·질환의심 등)과 수치가 있으면 그대로 따르고, [evaluations]는 같은 수치를 국민건강보험공단 기준으로 다시 판정한 값입니다. 둘이 다르면 차이를 알려 주세요. 서류에 수치가 없으면 정상 여부를 판단하지 마세요.\n"
@@ -347,11 +340,17 @@ _SYSTEM_PROMPT = (
 )
 
 _ANALYSIS_FORMAT = (
-    "출력 형식(서류 설명 요청):\n"
-    "### 📝 한눈에 보기\n"
-    "- 이 서류가 무슨 서류이고 무엇을 말하는지 3~5문장으로 쉽게 요약하세요. 서류에 실제로 있는 내용으로만 구성하고, 이 문단에는 서류의 전문 용어를 그대로 쓰지 말고 모두 쉬운 말로 바꿔 쓰세요.\n"
-    "### 🔍 항목별 해설\n"
-    "- 서류에 실제로 적힌 항목만, 서류에 나온 순서와 항목명 그대로 '서류 표기 → 쉬운 말과 짧은 설명' 형태로 쓰세요. 서류 종류에 맞는 구조(진단서는 병명·치료·소견, 검진 통보서는 검사 항목별 수치와 판정, 처방전은 약과 용법 등)를 따르세요.\n"
+    "출력 형식(서류 설명 요청): 반드시 아래 두 부분 순서로 쓰세요. 서류에 실제로 있는 내용만 쓰고, 해당 내용이 없는 줄·항목은 통째로 생략하세요.\n"
+    "### 📝 핵심 요약\n"
+    "- 첫 줄: 이 서류가 무슨 서류이고 전체 상황이 어떤지 1~2문장으로 쓰세요. [attention_items]나 서류 판정에 높거나 주의가 필요한 수치가 있으면 항목명과 수치를 짚어 '○○ 수치가 기준보다 높은 상태' 식으로 말하세요.\n"
+    "- 질병·진단명이 있으면 '병명(서류 표기): 어느 장기의 어떤 병인지 한 줄'로 병명마다 한 줄씩 쓰세요.\n"
+    "- 약이 있으면 '약 이름: 무엇을 위한 약인지 한 줄'로 약마다 한 줄씩 쓰세요.\n"
+    "- 요약 부분은 짧은 문장의 글머리 기호로만 쓰고 전문 용어는 쉬운 말로 바꾸세요.\n"
+    "### 🔍 상세 설명\n"
+    "- 서류에 나온 순서와 항목명 그대로 '서류 표기 → 쉬운 말과 설명' 형태로 풀어 쓰세요. 서류 종류에 맞는 구조(진단서는 병명·치료·소견, 검진 통보서는 검사 항목별 수치와 판정, 처방전은 약과 용법 등)를 따르세요.\n"
+    "- 수치: 높거나 주의가 필요한 항목부터, 내 수치·기준·판정과 그 의미를 설명하세요.\n"
+    "- 질병: 어떤 병인지, 서류에 적힌 치료·소견이 무슨 뜻인지 설명하세요.\n"
+    "- 약: 약 이름마다 일반적으로 어떤 목적의 약인지와 서류에 적힌 용법(1회량·횟수·일수)을 쉽게 풀어 쓰세요. 서류에 없는 부작용·병용 금기·용량 조절은 단정하지 말고 약 변경은 처방한 의사나 약사와 상의하라고 안내하세요.\n"
     "마지막 줄에 '원본 서류와 담당 의사의 설명이 우선이며 이 설명은 이해를 돕기 위한 참고용입니다.'를 쓰세요.\n"
 )
 
@@ -379,10 +378,12 @@ def _build_context_block(state: MedihanState) -> Dict[str, Any]:
             {"term": g["term"], "matched_by": g["matched_by"], **g["details"]} for g in state.get("glossary_hits", [])
         ],
         "evaluations": state.get("evaluations") or [],
-        "confirm_exam_eligible": state.get("confirm_exam_eligible", []),
-        "document_guides": [
-            {"title": d.get("title"), "content": d.get("content")} for d in rag_sources if d.get("category") == "문서안내"
+        "attention_items": [
+            {k: e.get(k) for k in ("item", "value", "unit", "status", "reference")}
+            for e in state.get("evaluations") or []
+            if e.get("severity") != "normal"
         ],
+        "confirm_exam_eligible": state.get("confirm_exam_eligible", []),
         "medical_references": [
             {
                 "title": d.get("title"),
@@ -393,7 +394,6 @@ def _build_context_block(state: MedihanState) -> Dict[str, Any]:
             for d in rag_sources
             if (
                 d.get("source") != "KCD-9 상병마스터"
-                and d.get("category") != "문서안내"
                 and str(d.get("content") or "").strip()
             )
         ],
@@ -410,6 +410,7 @@ def _build_context_block(state: MedihanState) -> Dict[str, Any]:
             )
         ],
         "policy_references": policy_results or None,
+
         "panel_action": (
             "병원 관련 인터넷 검색 예정. "
             "검색 결과는 병원 안내 패널에서 확인 가능."
@@ -437,27 +438,26 @@ def chat_summary_node(state: MedihanState) -> Dict[str, Any]:
 
     system_prompt = _SYSTEM_PROMPT + {"analyze": _ANALYSIS_FORMAT, "summarize": _SUMMARY_FORMAT}.get(intent, _CHAT_FORMAT)
 
-    messages: List[Any] = [SystemMessage(content=system_prompt)]
+    history: List[Any] = []
     for turn in (state.get("chat_history") or [])[-6:]:
         role, content = turn.get("role"), turn.get("content", "")
         if role == "user" and content:
-            messages.append(HumanMessage(content=content))
+            history.append(HumanMessage(content=content))
         elif role == "assistant" and content:
-            messages.append(AIMessage(content=content))
-
-    messages.append(
-        HumanMessage(
-            content=(
-                f"[사용자 질문]\n{user_msg}\n\n"
-                f"[서류 원문 · 도구 조회 결과 · 의학 참고 자료]\n{json.dumps(_build_context_block(state), ensure_ascii=False)}"
-            )
-        )
-    )
+            history.append(AIMessage(content=content))
 
     llm_error = ""
     try:
         llm = ChatOpenAI(model=openai_model(), api_key=api_key, temperature=0.2)
-        reply = str(llm.invoke(messages).content).strip()
+        chain = _CHAT_PROMPT | llm | StrOutputParser()
+        reply = chain.invoke(
+            {
+                "system_prompt": system_prompt,
+                "history": history,
+                "user_msg": user_msg,
+                "context": json.dumps(_build_context_block(state), ensure_ascii=False),
+            }
+        ).strip()
         llm_mode = "openai"
     except Exception as exc:
         llm_error = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -510,17 +510,14 @@ def premium_report_node(state: MedihanState) -> Dict[str, Any]:
 
 def _route_after_rag(state: MedihanState) -> str:
     # 서류에서 확진검사 대상이 판정되면 분석 단계에서 지원 제도도 함께 조회한다
-    if state.get("needs_policy_search") or (state.get("intent") == "analyze" and state.get("confirm_exam_eligible")):
+    intent = state.get("intent")
+    if intent == "policy_search" or (intent == "analyze" and state.get("confirm_exam_eligible")):
         return "policy_search_node"
     return "chat_summary_node"
 
 
 def _route_after_chat(state: MedihanState) -> str:
-    if state.get("needs_report"):
-        return "premium_report_node"
-    if state.get("needs_hospital"):
-        return "premium_hospital_node"
-    return END
+    return {"export_report": "premium_report_node", "hospital_recommend": "premium_hospital_node"}.get(state.get("intent"), END)
 
 
 def build_medihan_graph():

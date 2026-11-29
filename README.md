@@ -5,11 +5,11 @@
 ## 주요 기능
 
 - **문서 전처리 & 개인정보 마스킹**: 의료 서류(이미지/PDF)를 EasyOCR로 인식하고 이름·주민등록번호·나이·연락처를 자동으로 가립니다. 마스킹 항목은 선택할 수 있습니다.
-- **서류 기반 해설**: 정해진 템플릿에 값을 채우지 않습니다. OCR로 읽은 서류 원문을 기준으로 (1) 질병코드를 KCD-9 전체 표에서 정확 조회, (2) 병명·시술·검사 용어를 용어 사전에서 정확 조회, (3) 입·퇴원 기간 같은 날짜를 코드로 계산, (4) 서류 종류별 읽는 법과 판정기준을 RAG로 검색한 뒤, 이 결과를 근거로 LLM이 서류에 실제로 적힌 항목만 해설합니다. 서류에 없는 항목은 언급하지 않습니다.
+- **서류 기반 해설**: 정해진 템플릿에 값을 채우지 않습니다. OCR로 읽은 서류 원문을 기준으로 (1) 질병코드를 KCD-9 전체 표에서 정확 조회, (2) 병명·시술·검사 용어를 용어 사전에서 정확 조회, (3) 입·퇴원 기간 같은 날짜를 코드로 계산, (4) 판정기준·질병 관리 지침을 RAG로 검색한 뒤, 이 결과를 근거로 LLM이 서류에 실제로 적힌 항목만 해설합니다. 서류에 없는 항목은 언급하지 않습니다.
 - **검진 수치 판정**: 혈압, 공복혈당, 콜레스테롤 등을 국민건강보험공단 판정기준으로 평가합니다. 기준값은 코드가 아니라 `backend/app/data/nhis_criteria.json`에 있으며, 서류에 적힌 판정과 다르면 차이를 알려 줍니다.
-- **근거 기반 답변 (RAG)**: `backend/knowledge_base/`의 문서를 ChromaDB에 인덱싱해 근거와 함께 답변합니다. 관련도가 낮은 검색 결과는 버립니다(`RAG_MIN_SCORE`). `04_kcd_disease_codes_sample.md`, `05_plain_language_terms_sample.md`, `06_medical_document_guide.md`는 샘플이며, 서비스 전에 KCD 원문·의학용어집으로 교체·확장해야 합니다. 사전형 항목은 `## 공식명 | 별칭, 별칭 | 코드` 제목줄 형식을 따라야 정확 조회되며, `- 쉬운 말:`, `- 진료과:` 같은 줄이 해설과 진료과 추천에 쓰입니다.
+- **근거 기반 답변 (RAG)**: `backend/knowledge_base/`의 문서를 Chroma(langchain-chroma)에 인덱싱해 근거와 함께 답변합니다. 관련도가 낮은 검색 결과는 버립니다(`RAG_MIN_SCORE`). `04_kcd_disease_codes_sample.md`, `05_plain_language_terms_sample.md`, `06_medical_document_guide.md`는 샘플이며, 서비스 전에 KCD 원문·의학용어집으로 교체·확장해야 합니다. 사전형 항목은 `## 공식명 | 별칭, 별칭 | 코드` 제목줄 형식을 따라야 정확 조회되며, `- 쉬운 말:`, `- 진료과:` 같은 줄이 해설과 진료과 추천에 쓰입니다.
 - **LangGraph 에이전트**: 요청 의도를 분류(버튼 → LLM 분류 → 키워드 순)하여 수치 판정 → 코드·용어·근거 조회 → 정책 검색 → 해설 → 병원 검색 → 리포트 생성 순으로 처리합니다.
-- **공공 정책·병원 검색**: DuckDuckGo 웹 검색 결과만 사용합니다. 임의로 만든 병원·정책 정보는 없으며, 검색에 실패하면 실패했다고 안내합니다. 병원 검색에는 서류에서 도출된 진료과와 사용자가 입력한 지역이 필요합니다.
+- **공공 정책·병원 검색**: 정책은 RAG 문서와 DuckDuckGo 검색, 병원은 카카오 로컬 API(`KAKAO_REST_API_KEY`)로 조회합니다. 질병관리청 공식 건강정보는 `KDCA_API_KEY`로 가져옵니다. 임의로 만든 병원·정책 정보는 없으며, 조회에 실패하면 실패했다고 안내합니다.
 - **리포트 내보내기**: Word(.docx), PDF, 요약 카드 이미지(.png)로 저장합니다. 결과물은 `backend/generated_reports/`에 생성됩니다. 한글 폰트는 `MEDIHAN_FONT_PATH`로 지정할 수 있습니다.
 - **OpenAI API 키**: 서류 해설에는 키가 필요합니다. 키가 없으면 해설을 지어내지 않고 코드·용어·판정 조회 결과와 마스킹된 인식 원문만 보여 줍니다. 웹 UI 상단에서 키를 입력할 수 있습니다.
 
@@ -18,7 +18,7 @@
 | 구분 | 사용 기술 |
 | --- | --- |
 | Frontend | React 18, Vite 5, Tailwind CSS 4, lucide-react |
-| Backend | FastAPI, Uvicorn, LangChain, LangGraph, ChromaDB |
+| Backend | FastAPI, Uvicorn, LangChain(LCEL), LangGraph, langchain-chroma |
 | AI / OCR | OpenAI (기본 `gpt-4o-mini`), EasyOCR, OpenCV, PyMuPDF |
 | 리포트 | python-docx, ReportLab, Pillow |
 
@@ -33,7 +33,7 @@ medihan/
 │   │   ├── agent/             # LangGraph 워크플로우(graph.py), 도구(tools.py)
 │   │   ├── services/          # OCR/마스킹, RAG, 코드·용어 조회, 판정 엔진, 리포트
 │   │   └── data/              # KCD-9 코드표, 건강검진 판정기준(nhis_criteria.json)
-│   ├── knowledge_base/        # 의학 근거 문서(.md) 및 ChromaDB 저장소
+│   ├── knowledge_base/        # 의학 근거 PDF, OCR 캐시, Chroma 저장소
 │   ├── generated_reports/     # 생성된 리포트 출력 폴더
 │   ├── requirements.txt
 │   └── .env.example
@@ -42,6 +42,33 @@ medihan/
     ├── vite.config.js         # /api 요청을 백엔드(8000)로 프록시
     └── package.json
 ```
+
+## 처리 흐름과 모듈 역할
+
+```
+[업로드] 프런트 SecureDocumentUpload
+   └─ POST /api/preprocess ─ upload_validation(파일 검증) → ocr_masking(OCR·개인정보 마스킹·수치 추출)
+
+[질문·분석] POST /api/chat ─ agent/graph.py (LangGraph)
+   router_node ─ 요청 의도 분류 (버튼 → LLM → 키워드)
+     → metric_eval_node ─ health_criteria + nhis_criteria.json 으로 수치 판정
+     → rag_evidence_node ─ kcd_lookup(질병코드) · glossary_lookup(용어) · document_facts(날짜)
+                           · rag_service(PDF 벡터 검색) · kdca_rag(질병관리청 공식 링크)
+     → policy_search_node ─ 확진검사 등 지원 제도 조회 (정책 질문이거나 확진검사 대상일 때)
+     → chat_summary_node ─ LCEL(prompt | LLM | parser)로 "핵심 요약 → 상세 설명" 생성
+     → premium_hospital_node ─ hospital_search(카카오) / premium_report_node ─ report_exporter(docx·pdf·png)
+
+[결과] 프런트 DocumentResultViewer · HospitalFinder · App.jsx(채팅) / GET /api/download 로 리포트 다운로드
+```
+
+| 파일 | 역할 |
+| --- | --- |
+| `main.py` | API 라우트, 요청·응답 모델, 서버 시작 시 RAG 색인 |
+| `agent/graph.py` | LangGraph 노드·분기, LLM 프롬프트(LCEL) |
+| `agent/tools.py` | 노드가 호출하는 `@tool` 래퍼 (판정·조회·검색·리포트) |
+| `services/rag_service.py` | PDF 로딩(스캔본은 OCR) → 청킹 → 임베딩 → Chroma 검색 |
+| `services/ocr_masking.py` | EasyOCR, 개인정보 탐지·마스킹, 검진 수치 추출 |
+| `config.py` | 모델명·RAG 임계값·폰트 경로 등 공통 설정 |
 
 ## 사전 준비
 
@@ -123,7 +150,7 @@ npm run preview    # 빌드 결과 미리보기
 
 ## 참고 사항
 
-- `knowledge_base/`에 `.md`, `.txt`, `.pdf` 문서를 추가한 뒤 `/api/rag/reindex`를 호출하면 근거 문서가 갱신됩니다.
+- `knowledge_base/`에 `.pdf` 문서를 추가한 뒤(텍스트 레이어가 없는 스캔본은 EasyOCR로 읽으며 결과는 `ocr_cache/`에 저장되어 재색인 때 재사용됩니다. 첫 OCR은 쪽당 수 초 걸립니다) `/api/rag/reindex`를 호출하면 근거 문서가 갱신됩니다.
 - `knowledge_base/`의 문서와 `generated_reports/`의 리포트는 `.gitignore`로 저장소에서 제외됩니다(폴더는 `.gitkeep`으로 유지). 새 환경에서는 근거 문서를 직접 넣고 `/api/rag/reindex`를 호출하세요. KCD-9 상병마스터 xlsx를 `knowledge_base/`에 두고 `python scripts/build_kcd9_lookup.py`를 실행하면 `app/data/kcd9_codes.json`이 만들어집니다.
 - `.env` 파일에는 API 키가 들어가므로 외부 저장소에 커밋하지 마세요.
 - 본 서비스는 건강검진 결과 이해를 돕는 참고용이며, 의학적 진단·치료를 대체하지 않습니다. 정확한 판단은 의료진과 상담하세요.

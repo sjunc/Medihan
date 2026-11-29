@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-SOURCE = "질병관리청 국가건강정보포털"
 BASE = "https://health.kdca.go.kr/healthinfo/biz/health"
 VIEW = f"{BASE}/gnrlzHealthInfo/gnrlzHealthInfo/gnrlzHealthInfoView.do"
 
@@ -162,15 +161,6 @@ _BASE_CATALOG: tuple[dict[str, Any], ...] = (
         "updated_at": None,
     },
 )
-
-
-def _normalize(value: object) -> str:
-    """검색용으로 공백·기호·대소문자를 정규화한다."""
-    return re.sub(
-        r"[^0-9a-z가-힣]",
-        "",
-        str(value or "").lower(),
-    )
 
 
 def _valid_official_url(value: str) -> bool:
@@ -349,117 +339,3 @@ def _load_catalog() -> tuple[dict[str, Any], ...]:
 # 서버 시작 시 확장 파일을 읽는다.
 # CSV 수정 후에는 백엔드를 재시작해야 한다.
 CATALOG = _load_catalog()
-
-
-def search_official_health_info(
-    query: str = "",
-    limit: int = 6,
-) -> dict[str, Any]:
-    """입력한 질문과 관련된 KDCA 공식 콘텐츠를 검색한다.
-
-    환자정보나 검색어를 외부 API로 전송하지 않는다.
-    일치하는 제목과 링크만 반환한다.
-    """
-    cleaned = re.sub(
-        r"\s+",
-        " ",
-        str(query or ""),
-    ).strip()[:100]
-
-    normalized = _normalize(cleaned)
-
-    tokens = [
-        _normalize(token)
-        for token in re.findall(
-            r"[0-9A-Za-z가-힣]+",
-            cleaned,
-        )
-        if len(_normalize(token)) >= 2
-    ]
-
-    limit = max(
-        0,
-        min(int(limit), 20),
-    )
-
-    ranked: list[
-        tuple[int, int, dict[str, Any]]
-    ] = []
-
-    for index, item in enumerate(CATALOG):
-        title = _normalize(
-            item["title"]
-        )
-
-        keywords = {
-            _normalize(keyword)
-            for keyword in item["keywords"]
-            if len(_normalize(keyword)) >= 2
-        }
-
-        score = 0
-
-        if normalized:
-            # 제목이 정확히 일치하면 가장 높은 점수.
-            if title == normalized:
-                score += 20
-
-            elif (
-                len(title) >= 2
-                and title in normalized
-            ):
-                score += 10
-
-            # 사전 등록한 검사명·질병명 별칭.
-            score += sum(
-                5
-                for keyword in keywords
-                if keyword in normalized
-            )
-
-            score += sum(
-                2
-                for token in tokens
-                if (
-                    token == title
-                    or token in keywords
-                )
-            )
-
-            if score == 0:
-                continue
-
-        ranked.append(
-            (-score, index, item)
-        )
-
-    ranked.sort(
-        key=lambda item: (
-            item[0],
-            item[1],
-        )
-    )
-
-    items = [
-        {
-            "id": entry["id"],
-            "title": entry["title"],
-            "category": entry["category"],
-            "url": entry["url"],
-            "updated_at": entry["updated_at"],
-            "source": SOURCE,
-        }
-        for _, _, entry in ranked[:limit]
-    ]
-
-    return {
-        "query": cleaned,
-        "source": SOURCE,
-        "mode": "official_links_only",
-        "total_catalog_items": len(CATALOG),
-        "items": items,
-        "notice": (
-            "공식 콘텐츠의 제목과 링크만 제공합니다. "
-            "의료적 판단은 담당 의료진과 상담하세요."
-        ),
-    }

@@ -12,7 +12,6 @@ import re
 import socket
 import ssl
 import xml.etree.ElementTree as ET
-
 from html import unescape
 from html.parser import HTMLParser
 from urllib.error import HTTPError, URLError
