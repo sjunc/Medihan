@@ -32,6 +32,10 @@ import {
   ZoomIn,
 } from 'lucide-react'
 import SimpleMarkdown from './components/SimpleMarkdown'
+import SecureDocumentUpload from './components/SecureDocumentUpload'
+import DocumentResultViewer from './components/DocumentResultViewer'
+
+import HospitalFinder from './components/HospitalFinder'
 
 const METRIC_LABELS = {
   systolic_bp: '수축기 혈압',
@@ -58,6 +62,13 @@ export default function App() {
 
   // 문서 업로드 & 마스킹 상태
   const [uploadedFile, setUploadedFile] = useState(null)
+
+  // 자동 마스킹된 페이지를 수동 편집기에 전달.
+  const [automaticBase, setAutomaticBase] = useState(null)
+
+  // 실제 파일에 이미 적용된 페이지별 마스킹 개수.
+  const [fileMaskCounts, setFileMaskCounts] = useState([])
+
   const [maskOptions, setMaskOptions] = useState({
     mask_name: true,
     mask_rrn: true,
@@ -68,6 +79,7 @@ export default function App() {
   const [viewMode, setViewMode] = useState('masked')
   const [preprocessing, setPreprocessing] = useState(false)
   const [zoomImageOpen, setZoomImageOpen] = useState(false)
+  const [remaskRequestToken, setRemaskRequestToken] = useState(0)
 
   // 채팅 상태
   const [messages, setMessages] = useState([
@@ -102,7 +114,6 @@ export default function App() {
   const [hospitalNotice, setHospitalNotice] = useState('')
   const [reportFiles, setReportFiles] = useState({})
   const [exporting, setExporting] = useState(false)
-  const [hospitalLoading, setHospitalLoading] = useState(false)
 
   const [errorBanner, setErrorBanner] = useState('')
   const fileInputRef = useRef(null)
@@ -154,59 +165,188 @@ export default function App() {
     }
   }
 
-  async function runPreprocess({ file = uploadedFile, options = maskOptions }) {
-    if (!file) return
+  function resetDocumentResults() {
+    setPreprocessResult(null)
+    setViewMode('masked')
+    setZoomImageOpen(false)
+
+    setLatestEvaluations([])
+    setLatestRagSources([])
+    setLatestSummary('')
+    setRecommendedDepts([])
+    setHospitals([])
+    setHospitalNotice('')
+    setReportFiles({})
+  }
+
+  async function runPreprocess({
+    file = uploadedFile,
+    options = maskOptions,
+    mode = 'automatic',
+    baseCounts = fileMaskCounts,
+  } = {}) {
+    if (!file || preprocessing || chatLoading || exporting) {
+      return
+    }
+
+    const isAutomatic = mode === 'automatic'
+
+    // 수동 마스킹 확정 시 모든 자동 마스킹 옵션을 비활성화.
+    const effectiveOptions = isAutomatic
+      ? options
+      : {
+          mask_name: false,
+          mask_rrn: false,
+          mask_age: false,
+          mask_contact: false,
+        }
+
+    if (
+      isAutomatic &&
+      !Object.values(effectiveOptions).some(Boolean)
+    ) {
+      setErrorBanner(
+        '자동으로 가릴 개인정보 항목을 선택해 주세요.',
+      )
+      return
+    }
+
     setPreprocessing(true)
     setErrorBanner('')
+    resetDocumentResults()
+
     try {
       const form = new FormData()
-      form.append('file', file)
-      form.append('mask_name', String(options.mask_name))
-      form.append('mask_rrn', String(options.mask_rrn))
-      form.append('mask_age', String(options.mask_age))
-      form.append('mask_contact', String(options.mask_contact))
 
-      const res = await fetch('/api/preprocess', { method: 'POST', body: form })
+      form.append('file', file)
+
+      for (const [key, value] of Object.entries(effectiveOptions)) {
+        form.append(key, String(value))
+      }
+
+      const res = await fetch('/api/preprocess', {
+        method: 'POST',
+        body: form,
+      })
+
       if (!res.ok) {
         const err = await res.json().catch(() => ({}))
-        throw new Error(err.detail || '문서 인식에 실패했습니다.')
+
+        throw new Error(
+          typeof err.detail === 'string'
+            ? err.detail
+            : '문서 인식에 실패했습니다.',
+        )
       }
+
       const data = await res.json()
-      setPreprocessResult(data)
+
+      // 기존 마스킹과 새로 적용된 마스킹 개수를 합산.
+      const resultPages = (data.pages || []).map(
+        (page, index) => ({
+          ...page,
+          masked_count:
+            (baseCounts[index] || 0) +
+            (page.masked_count || 0),
+        }),
+      )
+
+      const result = {
+        ...data,
+        pages: resultPages,
+        masked_count: resultPages.reduce(
+          (total, page) => total + page.masked_count,
+          0,
+        ),
+      }
+
+      if (isAutomatic) {
+        // 자동 마스킹된 실제 페이지 이미지 보관.
+        setAutomaticBase({
+          file,
+          pages: resultPages,
+        })
+      }
+
+      setPreprocessResult(result)
+      setViewMode('masked')
+
     } catch (err) {
-      setErrorBanner(err.message)
+      setPreprocessResult(null)
+
+      setErrorBanner(
+        err.message || '문서 처리 중 오류가 발생했습니다.',
+      )
     } finally {
       setPreprocessing(false)
     }
   }
 
-  function handleFileChange(e) {
-    const file = e.target.files?.[0]
-    if (!file) return
-    setUploadedFile(file)
-    setViewMode('masked')
-    runPreprocess({ file, options: maskOptions })
-  }
+  function handleMaskedFile(
+    file,
+    { mode = 'attach', maskCounts = [] } = {},
+  ) {
+    if (
+      !file ||
+      preprocessing ||
+      chatLoading ||
+      exporting
+    ) return
 
-  function handleDrop(e) {
-    e.preventDefault()
-    const file = e.dataTransfer.files?.[0]
-    if (!file) return
     setUploadedFile(file)
-    setViewMode('masked')
-    runPreprocess({ file, options: maskOptions })
+    setAutomaticBase(null)
+    setErrorBanner('')
+    resetDocumentResults()
+
+    if (mode === 'attach') {
+      // 최초 첨부 시 서버로 전송하지 않는다.
+      setFileMaskCounts([])
+      return
+    }
+
+    if (mode === 'manual') {
+      setFileMaskCounts(maskCounts)
+
+      // 수동으로 마스킹된 파일은 OCR만 실행한다.
+      void runPreprocess({
+        file,
+        mode: 'manual',
+        baseCounts: maskCounts,
+      })
+    }
   }
 
   function handleToggleMaskOption(key) {
-    const updated = { ...maskOptions, [key]: !maskOptions[key] }
-    setMaskOptions(updated)
-    if (uploadedFile) {
-      runPreprocess({ file: uploadedFile, options: updated })
-    }
+    if (
+      preprocessing ||
+      chatLoading ||
+      exporting
+    ) return
+
+    // 체크박스를 변경해도 자동 마스킹을 실행하지 않는다.
+    setMaskOptions((previous) => ({
+      ...previous,
+      [key]: !previous[key],
+    }))
   }
 
   async function sendChat({ userMessage, actionType = 'auto' }) {
     if (chatLoading) return
+
+    if (preprocessing) {
+      setErrorBanner(
+        '문서 처리 완료 후 이용해 주세요.',
+      )
+      return
+    }
+
+    if (uploadedFile && !preprocessResult) {
+      setErrorBanner(
+        '자동 마스킹 또는 수동 마스킹을 먼저 실행해 주세요.',
+      )
+      return
+    }
+
     const trimmed = (userMessage || '').trim()
     if (!trimmed && actionType === 'auto') return
 
@@ -271,8 +411,18 @@ export default function App() {
       if (data.recommended_departments?.length) setRecommendedDepts(data.recommended_departments)
       if (data.assistant_reply) setLatestSummary(data.assistant_reply)
 
-      if (data.hospitals?.length) setHospitals(data.hospitals)
-      if (data.hospitals) setHospitalNotice(data.hospital_notice || '')
+      // 병원 검색 응답인 경우에만 기존 검색 결과 갱신.
+      if (data.right_panel_tab === 'hospitals') {
+        setHospitals(
+          Array.isArray(data.hospitals)
+            ? data.hospitals
+            : []
+        )
+
+        setHospitalNotice(
+          data.hospital_notice || ''
+        )
+      }
       if (data.report_files && Object.keys(data.report_files).length > 0) {
         setReportFiles(data.report_files)
       }
@@ -312,31 +462,6 @@ export default function App() {
       setErrorBanner(err.message)
     } finally {
       setExporting(false)
-    }
-  }
-
-  async function handleRefreshHospitals(nextLocation) {
-    setLocation(nextLocation)
-    if (!nextLocation.trim() || recommendedDepts.length === 0) return
-    setHospitalLoading(true)
-    try {
-      const res = await fetch('/api/hospitals', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          departments: recommendedDepts,
-          location: nextLocation,
-        }),
-      })
-      if (res.ok) {
-        const data = await res.json()
-        setHospitals(data.hospitals || [])
-        setHospitalNotice(data.notice || '')
-      }
-    } catch {
-      // ignore
-    } finally {
-      setHospitalLoading(false)
     }
   }
 
@@ -459,34 +584,39 @@ export default function App() {
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 space-y-4">
-            {/* 파일 업로드 드롭존 */}
-            <div
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={handleDrop}
-              onClick={() => fileInputRef.current?.click()}
-              className="border-2 border-dashed border-slate-300 hover:border-sky-500 hover:bg-sky-50/40 rounded-xl p-4 text-center cursor-pointer transition space-y-1.5"
-            >
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".pdf,.png,.jpg,.jpeg,.webp"
-                onChange={handleFileChange}
-                className="hidden"
-              />
-              <Upload className="w-6 h-6 text-sky-700 mx-auto" />
-              <div className="text-xs font-semibold text-slate-800">
-                {uploadedFile ? uploadedFile.name : '진단서·검진 결과지 (PDF · 이미지) 선택'}
-              </div>
-              <p className="text-[11px] text-slate-500">파일을 끌어다 놓거나 클릭해 업로드하세요</p>
-            </div>
+            {/* 파일 첨부 */}
+            <SecureDocumentUpload
+              inputRef={fileInputRef}
+              uploadedFileName={uploadedFile?.name}
+              onFileReady={handleMaskedFile}
+              reopenRequestToken={remaskRequestToken}
+              automaticBase={automaticBase}
+              processing={
+                preprocessing ||
+                chatLoading ||
+                exporting
+              }
+            />
 
-            {/* 개인정보 마스킹 체크박스 */}
-            <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-                <Lock className="w-3.5 h-3.5 text-slate-500" />
-                <span>개인정보 자동 가림 항목</span>
-              </div>
-              <div className="grid grid-cols-2 gap-1.5">
+            {/* 개인정보 자동 가림 항목 드롭다운 */}
+            <details className="rounded-xl border border-slate-200 bg-slate-50">
+
+              <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-3 select-none">
+                <Lock className="h-3.5 w-3.5 text-slate-500" />
+
+                <span className="flex-1 text-xs font-bold text-slate-700">
+                  개인정보 자동 가림 항목
+                </span>
+
+                <span className="rounded-md bg-sky-100 px-2 py-1 text-[10px] font-semibold text-sky-800">
+                  {Object.values(maskOptions).filter(Boolean).length}개 선택
+                </span>
+
+                <ChevronDown className="h-4 w-4 text-slate-500" />
+              </summary>
+
+              <div className="space-y-2 border-t border-slate-200 p-3">
+
                 {[
                   { key: 'mask_name', label: '이름' },
                   { key: 'mask_rrn', label: '주민등록번호' },
@@ -495,76 +625,126 @@ export default function App() {
                 ].map((opt) => (
                   <label
                     key={opt.key}
-                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 cursor-pointer hover:border-sky-400"
+                    className={`flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 ${
+                      preprocessing || chatLoading || exporting
+                        ? 'cursor-not-allowed opacity-50'
+                        : 'cursor-pointer hover:border-sky-400'
+                    }`}
                   >
                     <input
                       type="checkbox"
                       checked={maskOptions[opt.key]}
-                      onChange={() => handleToggleMaskOption(opt.key)}
+                      disabled={
+                        preprocessing ||
+                        chatLoading ||
+                        exporting
+                      }
+                      onChange={() =>
+                        handleToggleMaskOption(opt.key)
+                      }
                       className="rounded text-sky-700 focus:ring-sky-600"
                     />
-                    <span className="text-xs text-slate-700">{opt.label}</span>
+
+                    <span className="text-xs text-slate-700">
+                      {opt.label}
+                    </span>
                   </label>
                 ))}
-              </div>
-            </div>
 
-            {/* 이미지 비교 프리뷰 */}
-            <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50">
-              <div className="bg-white px-2.5 py-2 border-b border-slate-200 flex items-center justify-between">
-                <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('masked')}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition ${
-                      viewMode === 'masked' ? 'bg-slate-900 text-white' : 'text-slate-600'
-                    }`}
-                  >
-                    마스킹 화면
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewMode('original')}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition ${
-                      viewMode === 'original' ? 'bg-slate-700 text-white' : 'text-slate-600'
-                    }`}
-                  >
-                    원본 화면
-                  </button>
-                </div>
-                {activeImageSrc && (
-                  <button
-                    type="button"
-                    onClick={() => setZoomImageOpen(true)}
-                    className="p-1 text-slate-500 hover:text-sky-700 rounded"
-                    title="크게 보기"
-                  >
-                    <ZoomIn className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  선택한 항목은 자동 마스킹 버튼을
+                  눌렀을 때 적용됩니다.
+                </p>
 
-              <div className="min-h-[210px] flex items-center justify-center p-2">
+              </div>
+            </details>
+
+            {/* 자동 / 수동 마스킹 버튼 */}
+            <div className="grid grid-cols-2 gap-2">
+
+              <button
+                type="button"
+                disabled={
+                  !uploadedFile ||
+                  preprocessing ||
+                  chatLoading ||
+                  exporting ||
+                  !Object.values(maskOptions).some(Boolean)
+                }
+                onClick={() => {
+                  void runPreprocess({
+                    mode: 'automatic',
+                  })
+                }}
+                className="flex items-center justify-center gap-1.5 rounded-lg bg-sky-700 px-3 py-2.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:cursor-not-allowed disabled:opacity-40"
+              >
                 {preprocessing ? (
-                  <div className="flex flex-col items-center gap-2 py-10 text-sky-700">
-                    <Loader2 className="w-6 h-6 animate-spin" />
-                    <span className="text-xs font-medium">문서를 읽고 개인정보를 가리는 중입니다...</span>
-                  </div>
-                ) : activeImageSrc ? (
-                  <img
-                    src={activeImageSrc}
-                    alt="업로드된 의료 서류"
-                    onClick={() => setZoomImageOpen(true)}
-                    className="w-full max-h-[280px] object-contain rounded cursor-zoom-in bg-white shadow-xs"
-                  />
+                  <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
-                  <div className="text-center py-10 px-4 space-y-1.5">
-                    <Eye className="w-7 h-7 text-slate-300 mx-auto" />
-                    <p className="text-xs text-slate-400">결과지를 올리면 가림 처리된 화면을 확인할 수 있습니다.</p>
-                  </div>
+                  <ShieldCheck className="h-4 w-4" />
                 )}
-              </div>
+
+                자동 마스킹
+              </button>
+
+              <button
+                type="button"
+                disabled={
+                  !uploadedFile ||
+                  preprocessing ||
+                  chatLoading ||
+                  exporting
+                }
+                onClick={() => {
+                  setRemaskRequestToken(
+                    (value) => value + 1,
+                  )
+                }}
+                className="flex items-center justify-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2.5 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <FileImage className="h-4 w-4" />
+                수동 마스킹
+              </button>
+
             </div>
+
+            {/* 첨부 및 처리 상태 */}
+            {uploadedFile && !preprocessResult && !preprocessing && (
+              <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] leading-relaxed text-sky-800">
+                파일이 첨부되었습니다.
+                자동 마스킹 또는 수동 마스킹을 실행해 주세요.
+              </div>
+            )}
+
+            {preprocessResult && !preprocessing && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] leading-relaxed text-emerald-800">
+                문서 처리가 완료되었습니다.
+                개인정보가 모두 가려졌는지 확인해 주세요.
+              </div>
+            )}
+
+            {/* 이미지 비교 프리뷰: 다중 페이지 지원 */}
+            <DocumentResultViewer
+              result={preprocessResult}
+              loading={preprocessing}
+              viewMode={viewMode}
+              onChangeViewMode={setViewMode}
+              zoomOpen={zoomImageOpen}
+              onChangeZoomOpen={setZoomImageOpen}
+              fallbackImageSrc={activeImageSrc}
+              onRemask={
+                uploadedFile &&
+                !preprocessing &&
+                !chatLoading &&
+                !exporting
+                  ? () => {
+                      setRemaskRequestToken(
+                        (value) => value + 1,
+                      )
+                    }
+                  : undefined
+              }
+            />
 
             {/* 인식된 건강검진 수치 */}
             {preprocessResult && (
@@ -729,12 +909,42 @@ export default function App() {
                         {openRefMsgId === msg.id && (
                           <div className="mt-2 space-y-2">
                             {msg.rag_sources.map((src) => (
-                              <div key={src.id} className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs">
-                                <div className="font-bold text-slate-800">{src.title}</div>
-                                <div className="text-[10.5px] text-slate-500 mb-1">출처: {src.source}</div>
-                                <p className="text-slate-700 whitespace-pre-line leading-relaxed text-[11.5px]">
-                                  {src.content}
-                                </p>
+                              <div
+                                key={src.id}
+                                className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs"
+                              >
+                                <div className="font-bold text-slate-800">
+                                  {src.title}
+                                </div>
+
+                                <div className="text-[10.5px] text-slate-500 mb-1">
+                                  출처: {src.source}
+                                </div>
+
+                                {src.content ? (
+                                  <p className="text-slate-700 whitespace-pre-line leading-relaxed text-[11.5px]">
+                                    {src.content}
+                                  </p>
+                                ) : (
+                                  src.provider === 'kdca' && (
+                                    <p className="text-[11px] text-slate-500">
+                                      공식 건강정보 링크입니다. 본문은 AI 답변의 근거로 사용하지 않았습니다.
+                                    </p>
+                                  )
+                                )}
+
+                                {src.provider === 'kdca' &&
+                                  src.url?.startsWith('https://health.kdca.go.kr/') && (
+                                    <a
+                                      href={src.url}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="mt-2 inline-flex items-center gap-1 rounded-md border border-sky-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-sky-700 hover:bg-sky-50 hover:text-sky-900"
+                                    >
+                                      질병관리청 공식 원문 보기
+                                      <span aria-hidden="true">↗</span>
+                                    </a>
+                                  )}
                               </div>
                             ))}
                           </div>
@@ -1007,84 +1217,16 @@ export default function App() {
                     </div>
                   )}
                 </>
-              ) : (
-                <>
-                  <div className="space-y-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
-                    <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                      <MapPin className="w-3.5 h-3.5 text-sky-700" />
-                      <span>진료 지역 입력</span>
-                    </label>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={location}
-                        onChange={(e) => setLocation(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') handleRefreshHospitals(location)
-                        }}
-                        placeholder="예: 서울 종로구, 부산 해운대구"
-                        className="flex-1 text-xs bg-white border border-slate-200 rounded-lg px-2.5 py-2 outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => handleRefreshHospitals(location)}
-                        className="px-3 py-2 rounded-lg bg-sky-700 text-white text-xs font-semibold hover:bg-sky-800"
-                      >
-                        검색
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap gap-1 pt-1">
-                      <span className="text-[11px] text-slate-500">권장 진료과:</span>
-                      {recommendedDepts.length === 0 && (
-                        <span className="text-[11px] text-slate-500">서류 분석 후 표시됩니다</span>
-                      )}
-                      {recommendedDepts.map((dept) => (
-                        <span
-                          key={dept}
-                          className="text-[11px] font-semibold bg-sky-100 text-sky-800 px-2 py-0.5 rounded"
-                        >
-                          {dept}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-
-                  {hospitalLoading ? (
-                    <div className="py-8 flex items-center justify-center gap-2 text-xs text-sky-700">
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>추천 병원을 찾고 있습니다...</span>
-                    </div>
-                  ) : hospitals.length === 0 ? (
-                    <div className="space-y-2">
-                      {hospitalNotice && <p className="text-[11px] text-slate-600">{hospitalNotice}</p>}
-                      <button
-                        type="button"
-                        disabled={!location.trim() || recommendedDepts.length === 0}
-                        onClick={() => handleRefreshHospitals(location)}
-                        className="w-full py-2.5 rounded-xl bg-sky-700 text-white text-xs font-bold disabled:opacity-40"
-                      >
-                        {recommendedDepts.length === 0 ? '서류 분석 후 병원을 검색할 수 있습니다' : '병원 검색하기'}
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      {hospitals.map((h, i) => (
-                        <a
-                          key={i}
-                          href={h.url || undefined}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="block p-3 rounded-xl border border-slate-200 bg-white shadow-xs space-y-1.5 hover:bg-slate-50 transition"
-                        >
-                          <div className="font-bold text-xs text-slate-900">{h.name}</div>
-                          <div className="text-[11px] font-semibold text-sky-700">{h.department}</div>
-                          {h.reason && <p className="text-[11px] text-slate-700 bg-slate-50 p-2 rounded-lg line-clamp-3">{h.reason}</p>}
-                        </a>
-                      ))}
-                      <p className="text-[11px] text-slate-500">웹 검색 결과입니다. 방문 전 병원에 진료 여부를 확인해 주세요.</p>
-                    </div>
-                  )}
-                </>
+                            ) : (
+                <HospitalFinder
+                  departments={recommendedDepts}
+                  location={location}
+                  onLocationChange={setLocation}
+                  hospitals={hospitals}
+                  onHospitalsChange={setHospitals}
+                  notice={hospitalNotice}
+                  onNoticeChange={setHospitalNotice}
+                />
               )}
             </div>
           </aside>
