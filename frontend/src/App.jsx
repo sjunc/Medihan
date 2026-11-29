@@ -8,7 +8,6 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
-  Eye,
   FileImage,
   FileSpreadsheet,
   FileText,
@@ -17,7 +16,6 @@ import {
   Landmark,
   Loader2,
   Lock,
-  MapPin,
   Mic,
   MicOff,
   PanelRightClose,
@@ -25,11 +23,9 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
-  Upload,
   Volume2,
   VolumeX,
   X,
-  ZoomIn,
 } from 'lucide-react'
 import SimpleMarkdown from './components/SimpleMarkdown'
 import SecureDocumentUpload from './components/SecureDocumentUpload'

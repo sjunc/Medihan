@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 from pathlib import Path
@@ -18,19 +17,13 @@ from pydantic import BaseModel, Field
 
 from app.agent.graph import MEDIHAN_GRAPH
 from app.config import DEFAULT_OPENAI_MODEL
-from app.services.hospital_search import (
-    HospitalSearchError,
-    search_hospitals as search_kakao_hospitals,
-)
+from app.services.download_links import cleanup_report_files, verify_download_token
 from app.services.health_criteria import evaluate_metrics
+from app.services.hospital_search import HospitalSearchError
+from app.services.hospital_search import search_hospitals as search_kakao_hospitals
 from app.services.ocr_masking import process_document
 from app.services.rag_service import RAG_SERVICE
-from app.services.kdca_api import (
-    KDCAApiError,
-    fetch_kdca_content,
-)
 from app.services.report_exporter import REPORTS_DIR, generate_reports_bundle
-from app.services.download_links import cleanup_report_files, verify_download_token
 from app.services.upload_validation import (
     MAX_UPLOAD_BYTES,
     iter_pdf_page_files,
@@ -152,30 +145,6 @@ def set_api_key(req: ApiKeyRequest) -> Dict[str, Any]:
 def rag_status() -> Dict[str, Any]:
     api_key = RUNTIME_CONFIG.get("openai_api_key") or os.getenv("OPENAI_API_KEY", "").strip()
     return RAG_SERVICE.get_status(api_key=api_key)
-
-@app.get("/api/kdca/content/{content_id}")
-def kdca_content(content_id: str) -> Dict[str, Any]:
-    # 인증 없는 개발 환경의 시험용 API.
-    # 실서비스 공개 전에는 사용자 인증과 요청 제한 필요.
-    if (
-        os.getenv(
-            "MEDIHAN_KDCA_PREVIEW_ENABLED",
-            "false",
-        ).lower() != "true"
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail="KDCA 시험 조회 기능이 비활성화되어 있습니다.",
-        )
-
-    try:
-        return fetch_kdca_content(content_id)
-
-    except KDCAApiError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail=str(exc),
-        ) from exc
 
 @app.post("/api/rag/reindex")
 def rag_reindex() -> Dict[str, Any]:

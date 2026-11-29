@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from docx import Document
-from docx.shared import Inches, Pt, RGBColor
+from docx.shared import Pt, RGBColor
 from PIL import Image, ImageDraw, ImageFont
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -18,7 +18,6 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from app.config import first_existing_font
-from app.services.ocr_masking import get_korean_font_path
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 REPORTS_DIR = BASE_DIR / "generated_reports"
@@ -41,7 +40,7 @@ def _register_pdf_font() -> str:
 
 
 def _load_pil_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    font_path = get_korean_font_path()
+    font_path = first_existing_font()
     if font_path:
         try:
             return ImageFont.truetype(font_path, size=size)
@@ -341,6 +340,7 @@ def generate_image_card_report(payload: Dict[str, Any], out_path: Path) -> Path:
 def generate_reports_bundle(payload: Dict[str, Any], formats: List[str] | None = None) -> Dict[str, Dict[str, str]]:
     """고유 파일명·만료되는 임시 다운로드 URL을 사용해 보고서를 생성한다."""
     from uuid import uuid4
+
     from app.services.download_links import cleanup_report_files, sign_download_url
 
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
