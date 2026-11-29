@@ -168,6 +168,7 @@ export default function SecureDocumentUpload({
   inputRef,
   reopenRequestToken = 0,
   processing = false,
+  automaticBase = null,
 }) {
   const [sourceFile, setSourceFile] = useState(null)
   const [pages, setPages] = useState([])
@@ -183,10 +184,13 @@ export default function SecureDocumentUpload({
   const drawingRef = useRef(null)
   const operationRef = useRef(false)
 
-  // 이전 원본과 편집 정보는 브라우저 메모리에만 보관.
+  // 마지막으로 확정한 편집 정보.
   const committedRef = useRef(null)
-  const reopenTokenRef = useRef(reopenRequestToken)
 
+  // 현재 편집기의 자동 마스킹 기반 이미지.
+  const editorBaseRef = useRef(null)
+
+  const reopenTokenRef = useRef(reopenRequestToken)
   const page = pages[pageIndex]
   const pageMasks = masks[pageIndex] || []
   const maskCount = Object.values(masks).reduce(
@@ -683,12 +687,48 @@ export default function SecureDocumentUpload({
     }
   }
 
+  // 최초 파일 첨부 시 수동 편집기를 열지 않고
+  // 백엔드의 OCR 및 자동 마스킹을 실행한다.
+  function handleInitialUpload(file) {
+    if (
+      !file ||
+      locked ||
+      sourceFile ||
+      operationRef.current
+    ) return
+
+    setError('')
+
+    if (!SUPPORTED.test(file.name)) {
+      setError('PDF, PNG, JPG, JPEG, WEBP만 지원합니다.')
+      return
+    }
+
+    if (file.size === 0 || file.size > MAX_BYTES) {
+      setError(
+        '파일은 12MB 이하의 비어 있지 않은 파일이어야 합니다.',
+      )
+      return
+    }
+
+    // 추후 수동 마스킹 및 회전에 사용할 원본 보관.
+    committedRef.current = {
+      file,
+      masks: {},
+      rotations: {},
+    }
+
+    // 수동 마스킹 모달은 열지 않는다.
+    // 백엔드에서 OCR 및 자동 마스킹을 실행한다.
+    onFileReady(file)
+  }
+
   return (
     <>
       {/* 업로드 영역 */}
       <div
         onClick={() => {
-          if (!processing) {
+          if (!locked && !sourceFile) {
             inputRef?.current?.click()
           }
         }}
@@ -698,14 +738,14 @@ export default function SecureDocumentUpload({
         onDrop={(event) => {
           event.preventDefault()
 
-          if (!processing) {
-            void openFile(
+          if (!locked && !sourceFile) {
+            handleInitialUpload(
               event.dataTransfer.files?.[0],
             )
           }
         }}
         className={`rounded-xl border-2 border-dashed border-slate-300 p-4 text-center transition space-y-1.5 ${
-          processing
+          locked || sourceFile
             ? 'cursor-not-allowed opacity-50'
             : 'cursor-pointer hover:border-sky-500 hover:bg-sky-50/40'
         }`}
@@ -714,11 +754,14 @@ export default function SecureDocumentUpload({
           ref={inputRef}
           type="file"
           accept=".pdf,.png,.jpg,.jpeg,.webp"
-          disabled={processing}
+          disabled={locked || Boolean(sourceFile)}
           className="hidden"
+          onClick={(event) => {
+            event.stopPropagation()
+          }}
           onChange={(event) => {
-            if (!processing) {
-              void openFile(
+            if (!locked && !sourceFile) {
+              handleInitialUpload(
                 event.target.files?.[0],
               )
             }
@@ -727,29 +770,53 @@ export default function SecureDocumentUpload({
           }}
         />
 
-        <Upload className="mx-auto h-6 w-6 text-sky-700" />
+        {processing ? (
+          <Loader2 className="mx-auto h-6 w-6 animate-spin text-sky-700" />
+        ) : uploadedFileName ? (
+          <FileText className="mx-auto h-6 w-6 text-sky-700" />
+        ) : (
+          <Upload className="mx-auto h-6 w-6 text-sky-700" />
+        )}
 
-        <div className="text-xs font-semibold text-slate-800">
+        <div className="break-all text-xs font-semibold text-slate-800">
           {uploadedFileName ||
-            'PDF · 이미지 업로드 및 마스킹'}
+            'PDF · 이미지 업로드'}
         </div>
 
-        <p className="text-[11px] text-slate-500">
-          마스킹을 확정하기 전에는 원본 파일이 서버로 전송되지 않습니다.
+        <p className="text-[11px] leading-relaxed text-slate-500">
+          문서를 첨부하면 Medihan 서버에서 OCR과 개인정보
+          자동 마스킹을 실행합니다.
         </p>
       </div>
 
-      {/* 이전 마스킹 다시하기 */}
+      {/* 수동 마스킹 버튼 */}
       {committedRef.current && !sourceFile && (
         <button
           type="button"
-          disabled={processing}
+          disabled={locked}
           onClick={reopen}
-          className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-40"
+          className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2.5 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:opacity-40"
         >
-          <RotateCcw className="h-4 w-4" />
-          마스킹 다시하기
+          <Eraser className="h-4 w-4" />
+          수동 마스킹
         </button>
+      )}
+
+      {committedRef.current && !sourceFile && (
+        <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
+          자동으로 가려지지 않은 개인정보는 수동 마스킹을
+          이용해 추가로 가릴 수 있습니다.
+        </p>
+      )}
+
+      {/* 파일 첨부 오류 */}
+      {!sourceFile && error && (
+        <div
+          role="alert"
+          className="mt-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-700"
+        >
+          {error}
+        </div>
       )}
 
       {/* 문서 편집 모달 */}

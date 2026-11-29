@@ -17,7 +17,14 @@ from pydantic import BaseModel, Field
 
 from app.agent.graph import MEDIHAN_GRAPH
 from app.config import DEFAULT_OPENAI_MODEL
+
 from app.services.download_links import cleanup_report_files, verify_download_token
+
+from app.services.hospital_search import (
+    HospitalSearchError,
+    search_hospitals as search_web_hospitals,
+)
+
 from app.services.health_criteria import evaluate_metrics
 from app.services.hospital_search import HospitalSearchError
 from app.services.hospital_search import search_hospitals as search_kakao_hospitals
@@ -265,14 +272,14 @@ def run_chat(req: ChatRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/hospitals")
-def search_hospitals(req: HospitalRequest) -> Dict[str, Any]:
+def search_hospitals(
+    req: HospitalRequest,
+) -> Dict[str, Any]:
+
     try:
-        return search_kakao_hospitals(
+        return search_web_hospitals(
             departments=req.departments,
             location=req.location,
-            latitude=req.latitude,
-            longitude=req.longitude,
-            radius=req.radius,
         )
 
     except HospitalSearchError as exc:
