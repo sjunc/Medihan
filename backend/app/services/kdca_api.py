@@ -25,6 +25,7 @@ from urllib.request import (
 
 API_URL = "https://api.kdca.go.kr/api/provide/healthInfo"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+REQUEST_TIMEOUT_SECONDS = 8
 SUCCESS_CODES = {"S001", "0", "00"}
 
 
@@ -298,7 +299,7 @@ def fetch_kdca_content(content_id: str) -> dict:
     try:
         with opener.open(
             request,
-            timeout=30,
+            timeout=REQUEST_TIMEOUT_SECONDS,
         ) as response:
             xml_data = response.read(
                 MAX_RESPONSE_BYTES + 1
@@ -319,7 +320,7 @@ def fetch_kdca_content(content_id: str) -> dict:
             detail = "SSL/TLS 연결 오류"
 
         elif isinstance(reason, (socket.timeout, TimeoutError)):
-            detail = "서버 응답 시간 초과 (30초)"
+            detail = f"서버 응답 시간 초과 ({REQUEST_TIMEOUT_SECONDS}초)"
 
         elif isinstance(reason, socket.gaierror):
             detail = "DNS 주소 확인 실패"

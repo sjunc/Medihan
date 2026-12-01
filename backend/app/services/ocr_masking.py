@@ -15,8 +15,11 @@ import pymupdf
 from PIL import Image, ImageDraw, ImageFont
 
 from app.config import first_existing_font
+from app.services.metric_extractor import extract_health_metrics
 
 _OCR_READER = None
+MIN_OCR_LONG_SIDE = 1600
+MAX_OCR_SCALE = 3.0
 
 def _ensure_lzma_stub() -> None:
     """pyenv Python 빌드에 _lzma C 확장이 누락된 경우 torchvision/easyocr 임포트용 호환 스텁을 등록한다."""
@@ -203,6 +206,27 @@ def _group_rows(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return ordered
 
 
+def _merge_split_labels(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """'성 | 명'처럼 글자 사이가 벌어져 칸이 나뉜 라벨을 한 칸('성명')으로 합친다. 같은 줄의 한 글자 칸 둘이 개인정보 라벨이 될 때만 합친다."""
+    labels = {kw for kws in _PII_LABELS.values() for kw in kws}
+    merged: List[Dict[str, Any]] = []
+    skip = False
+    for idx, item in enumerate(items):
+        if skip:
+            skip = False
+            continue
+        nxt = items[idx + 1] if idx + 1 < len(items) else None
+        pair = item["text"].strip() + nxt["text"].strip() if nxt else ""
+        if nxt and nxt["row"] == item["row"] and len(item["text"].strip()) == 1 and len(nxt["text"].strip()) == 1 and pair in labels:
+            x1, y1 = min(item["bounds"][0], nxt["bounds"][0]), min(item["bounds"][1], nxt["bounds"][1])
+            x2, y2 = max(item["bounds"][2], nxt["bounds"][2]), max(item["bounds"][3], nxt["bounds"][3])
+            merged.append({**item, "text": pair, "bounds": (x1, y1, x2, y2), "bbox": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]})
+            skip = True
+        else:
+            merged.append(item)
+    return merged
+
+
 def _detect_pii_targets(ocr_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """줄 단위로 정렬된 OCR 결과에서 이름/주민번호/연령/연락처·주소 박스를 식별한다.
 
@@ -356,62 +380,25 @@ def _scrub_text(text: str, mask_options: Dict[str, bool]) -> str:
     return text
 
 
-def extract_health_metrics(text: str) -> Dict[str, Any]:
-    """OCR 텍스트 또는 사용자 직접 입력 텍스트에서 주요 건강검진 수치를 정규화 추출한다."""
-    metrics: Dict[str, Any] = {}
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if not lines:
-        lines = [text]
+def _reread_row(rgb: np.ndarray, rows: Dict[int, List[Dict[str, Any]]]):
+    """라벨은 있는데 값이 비어 있는 줄을 3배 확대해 다시 읽는다. 작은 글씨의 숫자 누락을 줄인다."""
+    reader = get_ocr_reader()
+    # 마스킹으로 문자열이 바뀐 줄은 키가 어긋나 재인식하지 않는다(개인정보 줄은 수치 대상이 아니다).
+    row_boxes = {" | ".join(it["text"] for it in items): items for items in rows.values()}
 
-    def _parse_num(s: str) -> float | int:
-        val = float(s.replace(",", "."))
-        return int(val) if val.is_integer() else round(val, 1)
+    def reread(line: str) -> str:
+        items = row_boxes.get(line)
+        if not items:
+            return ""
+        xs = [x for it in items for x in (it["bounds"][0], it["bounds"][2])]
+        ys = [y for it in items for y in (it["bounds"][1], it["bounds"][3])]
+        pad = 12
+        x1, x2 = max(min(xs) - pad, 0), min(max(xs) + pad, rgb.shape[1])
+        y1, y2 = max(min(ys) - pad, 0), min(max(ys) + pad, rgb.shape[0])
+        crop = cv2.resize(rgb[y1:y2, x1:x2], None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+        return " | ".join(reader.readtext(crop, detail=0, paragraph=False))
 
-    for line in lines:
-        clean = re.sub(r"(?<=\d),(?=\d{3}\b)", "", line)
-
-        # 혈압 (148/92 또는 148 | 92)
-        if "systolic_bp" not in metrics:
-            bp_m = re.search(
-                r"(?:혈[압합]|수축기|BP)?[^\d]{0,25}?(\d{2,3})\s*(?:/|\|)\s*(\d{2,3})\s*(?:mmn?Hg)?",
-                clean,
-                re.IGNORECASE,
-            )
-            if bp_m and ("혈" in clean or "BP" in clean.upper() or "mm" in clean.lower() or len(lines) <= 2):
-                sbp, dbp = int(bp_m.group(1)), int(bp_m.group(2))
-                if 70 <= sbp <= 260 and 40 <= dbp <= 160:
-                    metrics["systolic_bp"] = sbp
-                    metrics["diastolic_bp"] = dbp
-
-        line_patterns = [
-            ("fasting_glucose", r"(?:공[복북목부]\s*[혈철헬헐]?당|공복.{0,2}당|[혈철헬]당)\D{0,18}?(\d{2,3}(?:[.,]\d+)?)"),
-            ("ldl_cholesterol", r"(?<![a-zA-Z])LDL(?![a-zA-Z])(?:\s*콜레스테롤|\s*.{0,5}레스.{0,4})?\D{0,18}?(\d{2,3}(?:[.,]\d+)?)"),
-            ("hdl_cholesterol", r"(?<![a-zA-Z])HDL(?![a-zA-Z])(?:\s*콜레스테롤|\s*.{0,5}레스.{0,4})?\D{0,18}?(\d{2,3}(?:[.,]\d+)?)"),
-            ("triglycerides", r"중성지방\D{0,18}?(\d{2,3}(?:[.,]\d+)?)"),
-            ("ast", r"(?<![a-zA-Z])AST(?![a-zA-Z])(?:\s*\(SGOT\))?\D{0,18}?(\d{1,3}(?:[.,]\d+)?)"),
-            ("alt", r"(?<![a-zA-Z])ALT(?![a-zA-Z])(?:\s*\(SGPT\))?\D{0,18}?(\d{1,3}(?:[.,]\d+)?)"),
-            ("ggt", r"(?:감마\s*지티피|r-?GTP|γ-?GTP)\D{0,18}?(\d{1,3}(?:[.,]\d+)?)"),
-            ("egfr", r"(?:eGFR|신사구체여과율)\D{0,20}?(\d{1,3}(?:[.,]\d+)?)"),
-            ("hemoglobin", r"(?:혈색소|헤모글로빈|혈색스)\D{0,18}?(\d{1,2}(?:[.,]\d+)?)"),
-            ("bmi", r"(?:체질량지수|(?<![a-zA-Z])BMI?(?![a-zA-Z]))\D{0,18}?(\d{1,2}(?:[.,]\d+)?)"),
-        ]
-        for key, pat in line_patterns:
-            if key in metrics:
-                continue
-            m = re.search(pat, clean, re.IGNORECASE)
-            if m:
-                metrics[key] = _parse_num(m.group(1))
-
-        if "total_cholesterol" not in metrics and not re.search(r"(?<![a-zA-Z])(?:LDL|HDL)(?![a-zA-Z])", clean, re.IGNORECASE):
-            tc_m = re.search(
-                r"(?:총\s*콜레스테롤|총.{0,5}레스트?.{0,3}|콜레스테롤)\D{0,18}?(\d{2,3}(?:[.,]\d+)?)",
-                clean,
-                re.IGNORECASE,
-            )
-            if tc_m:
-                metrics["total_cholesterol"] = _parse_num(tc_m.group(1))
-
-    return metrics
+    return reread
 
 
 def process_document(
@@ -433,11 +420,15 @@ def process_document(
     ocr_engine = "Local OCR"
 
     reader = get_ocr_reader()
-    raw_results = reader.readtext(rgb, detail=1, paragraph=False)
+    # 해상도가 낮은 이미지는 숫자 인식률이 크게 떨어지므로 긴 변이 기준보다 짧으면 확대해서 읽고 좌표를 원본 기준으로 되돌린다.
+    scale = min(max(MIN_OCR_LONG_SIDE / max(rgb.shape[:2]), 1.0), MAX_OCR_SCALE)
+    ocr_input = cv2.resize(rgb, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale > 1.0 else rgb
+    raw_results = reader.readtext(ocr_input, detail=1, paragraph=False)
     for bbox, text, conf in raw_results:
         cleaned = str(text).strip()
         if not cleaned:
             continue
+        bbox = [[p[0] / scale, p[1] / scale] for p in bbox]
         bounds = _box_bounds(bbox)
         ocr_items.append(
             {
@@ -448,7 +439,7 @@ def process_document(
             }
         )
 
-    ocr_items = _group_rows(ocr_items)
+    ocr_items = _merge_split_labels(_group_rows(ocr_items))
 
     mask_options = {
         "name": mask_name,
@@ -484,7 +475,10 @@ def process_document(
     for idx, item in enumerate(ocr_items):
         rows.setdefault(item["row"], []).append(replacements.get(idx, item["text"]))
     safe_text = _scrub_text("\n".join(" | ".join(tokens) for _, tokens in sorted(rows.items())), mask_options)
-    metrics = extract_health_metrics(safe_text)
+    rows_by_no: Dict[int, List[Dict[str, Any]]] = {}
+    for item in ocr_items:
+        rows_by_no.setdefault(item["row"], []).append(item)
+    metrics = extract_health_metrics(safe_text, reread_line=_reread_row(rgb, rows_by_no))
 
     gender = "unknown"
     if re.search(r"성별\s*[:|]?\s*남|(?<![가-힣])남성(?![가-힣])|\|\s*남\s*(?:\||$)", safe_text):

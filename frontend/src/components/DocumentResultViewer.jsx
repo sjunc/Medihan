@@ -89,6 +89,7 @@ function PageNavigation({ pageIndex, pageCount, onPageChange }) {
 export default function DocumentResultViewer({
   result,
   loading = false,
+  loadingMode = 'automatic',
   viewMode = 'masked',
   onChangeViewMode,
   zoomOpen = false,
@@ -190,7 +191,11 @@ export default function DocumentResultViewer({
       {loading ? (
         <div className="flex min-h-[210px] flex-col items-center justify-center gap-2 py-10 text-sky-700">
           <Loader2 className="h-6 w-6 animate-spin" />
-          <span className="text-xs font-medium">문서 전체 페이지를 인식하고 마스킹하는 중입니다...</span>
+          <span className="text-xs font-medium">
+            {loadingMode === 'manual'
+              ? '마스킹된 문서의 글자를 인식하는 중입니다...'
+              : '문서 전체 페이지를 인식하고 마스킹하는 중입니다...'}
+          </span>
         </div>
       ) : currentSrc ? (
         <>

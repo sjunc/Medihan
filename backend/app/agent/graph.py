@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from typing import Any, Dict, List, Optional, TypedDict
@@ -25,8 +26,9 @@ from app.agent.tools import (
 )
 from app.config import openai_model
 from app.services.kdca_rag import retrieve_kdca_sources
-from app.services.ocr_masking import extract_health_metrics
+from app.services.metric_extractor import extract_health_metrics
 
+logger = logging.getLogger(__name__)
 INTENTS = ("analyze", "summarize", "policy_search", "hospital_recommend", "export_report", "chat")
 
 
@@ -104,6 +106,19 @@ def _classify_intent(msg: str, api_key: str) -> Optional[str]:
         return None
 
 
+_REGION = re.compile(r"((?:[가-힣]{2,6}시\s+)?[가-힣]{1,6}(?:구|군|시))(?=\s|$|근처|인근|주변|에서|의|쪽|에|로)")
+_REGION_STOP = {"서울시", "부산시", "대구시", "인천시", "광주시", "대전시", "울산시", "세종시"}
+
+
+def _extract_region(msg: str) -> str:
+    """질문 속 '영등포구', '수원시' 같은 지역명을 찾는다. 시·도만 있는 경우는 지역으로 보지 않는다."""
+    for match in _REGION.finditer(msg or ""):
+        region = " ".join(match.group(1).split())
+        if region not in _REGION_STOP and len(region.replace(" ", "")) >= 3:
+            return region
+    return ""
+
+
 def _keyword_intents(msg: str) -> Dict[str, bool]:
     low = msg.lower()
     return {name: any(k in low for k in words) for name, words in _FALLBACK_KEYWORDS.items()}
@@ -163,6 +178,23 @@ def _split_departments(text: str) -> List[str]:
     return [d.strip() for d in re.split(r",\s*(?![^()]*\))", text) if d.strip()]
 
 
+def _safe_call(func: Any, default: Any, **kwargs: Any) -> Any:
+    try:
+        return func(**kwargs)
+    except Exception:
+        logger.warning("외부 조회 실패: %s", getattr(func, "__name__", func), exc_info=True)
+        return default
+
+
+def _safe_tool(tool_fn: Any, args: Dict[str, Any], default: Any) -> Any:
+    """조회 도구 하나가 실패해도 서류 해설 전체가 멈추지 않도록 기본값으로 대체한다."""
+    try:
+        return json.loads(tool_fn.invoke(args))
+    except Exception:
+        logger.warning("조회 도구 실패: %s", getattr(tool_fn, "name", tool_fn), exc_info=True)
+        return default
+
+
 def rag_evidence_node(state: MedihanState) -> Dict[str, Any]:
     """서류의 질병코드·용어를 사전에서 정확 조회하고, 서류 종류 안내·판정기준·가이드는 벡터 검색으로 보완한다."""
     msg = state.get("user_message") or ""
@@ -175,9 +207,9 @@ def rag_evidence_node(state: MedihanState) -> Dict[str, Any]:
     glossary: List[Dict[str, Any]] = []
     facts: Dict[str, str] = {}
     if safe_text:
-        lookup = json.loads(lookup_kcd_code_tool.invoke({"document_text": safe_text}))
-        glossary = json.loads(lookup_glossary_tool.invoke({"document_text": safe_text}))
-        facts = json.loads(compute_document_facts_tool.invoke({"document_text": safe_text}))
+        lookup = _safe_tool(lookup_kcd_code_tool, {"document_text": safe_text}, lookup)
+        glossary = _safe_tool(lookup_glossary_tool, {"document_text": safe_text}, glossary)
+        facts = _safe_tool(compute_document_facts_tool, {"document_text": safe_text}, facts)
 
     kcd_sources = [
         {
@@ -199,7 +231,7 @@ def rag_evidence_node(state: MedihanState) -> Dict[str, Any]:
 
     searched: List[Dict[str, Any]] = []
     if query:
-        searched = json.loads(search_medical_guideline_tool.invoke({"query": query}))
+        searched = _safe_tool(search_medical_guideline_tool, {"query": query}, [])
 
     departments = list(state.get("recommended_departments") or [])
     for g in glossary:
@@ -210,24 +242,19 @@ def rag_evidence_node(state: MedihanState) -> Dict[str, Any]:
     nodes = list(state.get("executed_nodes") or [])
     nodes.append("rag_evidence_node")
 
+    # 질병코드 조회(로컬 KCD)가 실패하거나 코드가 없으면 서류 원문의 병명·용어로 KDCA 공식 정보를 찾는다.
+    official = _safe_call(
+        retrieve_kdca_sources,
+        [],
+        message=msg or safe_text[:500],
+        matched_conditions=[str(c.get("name", "")) for c in lookup["codes"]],
+        abnormal_metrics=abnormal_items,
+        glossary_terms=[str(g.get("term", "")) for g in glossary],
+        limit=2,
+    )
+
     return {
-        "rag_sources": (
-            retrieve_kdca_sources(
-                message=msg,
-                matched_conditions=[
-                    str(c.get("name", ""))
-                    for c in lookup["codes"]
-                ],
-                abnormal_metrics=abnormal_items,
-                glossary_terms=[
-                    str(g.get("term", ""))
-                    for g in glossary
-                ],
-                limit=2,
-            )
-            + kcd_sources
-            + searched
-        )[:12],
+        "rag_sources": (official + kcd_sources + searched)[:12],
         "kcd_codes": lookup["codes"],
         "unmatched_codes": lookup["unmatched_codes"],
         "glossary_hits": glossary,
@@ -332,11 +359,11 @@ _SYSTEM_PROMPT = (
     "2. '[개인정보_마스킹됨]'은 가려진 개인정보입니다. 추측하거나 언급하지 마세요.\n"
     "3. 모든 의학 용어(병명·약 이름 포함)는 중학생도 아는 일상어로 풀어 쓰되, 서류에 적힌 용어 자체는 '서류 표기'로 함께 보여 주세요. 쉬운 말은 [glossary]·[kcd_codes]에 있으면 그 내용을 우선 근거로 쓰고, 없으면 서류의 앞뒤 문맥과 일반 의학 지식으로 풀어 쓰되 뜻이 불확실하면 단정하지 말고 담당 의사에게 확인하라고 안내하세요. 병명은 어느 장기·부위의 병인지도 함께 알려 주세요.\n"
     "4. 질병코드의 공식 병명은 [kcd_codes]에 있는 값만 근거로 쓰세요. 서류의 병명과 공식 병명이 다르면 그 차이를 알려 주세요. [unmatched_codes]는 OCR 오인식일 수 있으므로 서류의 병명·질병분류기호 칸에 실제로 적힌 코드일 때만 '질병코드표에서 확인되지 않아 담당 의사에게 확인이 필요하다'고 알리세요.\n"
-    "5. 날짜는 서류에 적힌 그대로 쓰고, 입원 기간은 [computed_facts]의 값을 그대로 쓰세요. 직접 계산하지 마세요.\n"
+    "5. 날짜는 서류에 적힌 그대로 쓰되 [computed_facts]의 '읽을 수 없는 날짜'에 든 항목은 날짜 값을 쓰지 말고 '날짜를 읽지 못했습니다(원본 확인 필요)'라고만 하세요. 월·일을 추측하거나 '0월 0일'처럼 옮기지 마세요. 입원 기간은 [computed_facts]의 값을 그대로 쓰고 직접 계산하지 마세요.\n"
     "6. 서류에 적힌 판정(정상A·정상B·질환의심 등)과 수치가 있으면 그대로 따르고, [evaluations]는 같은 수치를 국민건강보험공단 기준으로 다시 판정한 값입니다. 둘이 다르면 차이를 알려 주세요. 서류에 수치가 없으면 정상 여부를 판단하지 마세요.\n"
     "7. 서류에 없는 항목은 아예 언급하지 마세요. '해당 없음', '기재되지 않음', '확인되지 않음' 같은 빈칸 채우기 문장을 쓰지 마세요.\n"
     "8. 검진 기준·제도·생활관리 설명이 필요할 때는 [medical_references]에 있는 내용만 근거로 쓰고 제목을 인용하세요. 거기에 없는 제도·금액·기관은 말하지 마세요.\n"
-    "9. 병원 추천 요청에서는 적절한 진료과와 그 이유를 설명하세요. 실제 병원 검색 결과가 없는 상태에서 병원명, 주소, 전화번호, 거리, 운영시간을 임의로 생성하지 마세요. 의료기관 검색 결과는 별도의 병원 안내 패널에서 제공되며, 해당 정보를 원문에서 확인하도록 안내하세요.\n"
+    "9. 병원 추천 요청에서는 [hospital_search]를 근거로 답하세요. 서류나 수치로 추천되는 진료과와 그 이유를 먼저 설명하고, region이 있으면 그 지역의 검색 결과를 병원 안내 패널에서 확인하라고 안내하세요. region이 없으면 병원 안내 패널의 지역 칸에 시·군·구를 입력하면 검색된다고 알려 주세요. result_count가 0이면 notice를 그대로 전하고 지역이나 진료과를 바꿔 보라고 안내하세요. 검색 결과(titles)에 없는 병원명, 주소, 전화번호, 거리, 운영시간은 절대 만들지 마세요.\n"
 )
 
 _ANALYSIS_FORMAT = (
@@ -353,6 +380,12 @@ _ANALYSIS_FORMAT = (
     "- 약: 약 이름마다 일반적으로 어떤 목적의 약인지와 서류에 적힌 용법(1회량·횟수·일수)을 쉽게 풀어 쓰세요. 서류에 없는 부작용·병용 금기·용량 조절은 단정하지 말고 약 변경은 처방한 의사나 약사와 상의하라고 안내하세요.\n"
     "마지막 줄에 '원본 서류와 담당 의사의 설명이 우선이며 이 설명은 이해를 돕기 위한 참고용입니다.'를 쓰세요.\n"
 )
+
+_DEFAULT_QUESTION = {
+    "analyze": "업로드한 의료 서류를 알기 쉽게 설명해줘.",
+    "hospital_recommend": "이 서류 결과로 어느 진료과와 병원을 찾아가면 좋을지 알려줘.",
+    "policy_search": "이 서류와 관련된 검진·지원 제도를 알려줘.",
+}
 
 _CHAT_FORMAT = (
     "출력 형식: 사용자의 질문에 먼저 직접 답하고, 필요할 때만 서류 내용을 근거로 짧게 덧붙이세요. 이전 대화와 이어지는 질문이면 같은 설명을 반복하지 마세요. 서류에 근거가 없는 내용은 모른다고 말하고, 의학적 판단이 필요한 내용은 담당 의사 상담을 권하세요.\n"
@@ -410,25 +443,27 @@ def _build_context_block(state: MedihanState) -> Dict[str, Any]:
             )
         ],
         "policy_references": policy_results or None,
-
-        "panel_action": (
-            "병원 관련 인터넷 검색 예정. "
-            "검색 결과는 병원 안내 패널에서 확인 가능."
-            if state.get("needs_hospital")
-            else (
-                "보고서 파일 생성 예정"
-                if state.get("needs_report")
-                else None
-            )
-        ),
+        "hospital_search": {
+            "region": state.get("location") or None,
+            "departments": state.get("recommended_departments") or [],
+            "result_count": len(state.get("hospitals") or []),
+            "titles": [h.get("title") for h in (state.get("hospitals") or [])[:5]],
+            "notice": state.get("hospital_notice") or None,
+        }
+        if state.get("intent") == "hospital_recommend"
+        else None,
+        "panel_action": {
+            "hospital_recommend": "병원 관련 인터넷 검색 예정. 검색 결과는 병원 안내 패널에서 확인 가능.",
+            "export_report": "보고서 파일 생성 예정",
+        }.get(state.get("intent", "")),
     }
 
 
 def chat_summary_node(state: MedihanState) -> Dict[str, Any]:
     """서류 원문과 도구 조회 결과(코드·용어·판정·RAG 근거)를 LLM에 주어 서류에 맞는 해설을 생성한다."""
     api_key = (state.get("api_key") or os.getenv("OPENAI_API_KEY") or "").strip()
-    user_msg = (state.get("user_message") or "").strip() or "업로드한 의료 서류를 알기 쉽게 설명해줘."
     intent = state.get("intent") or "chat"
+    user_msg = (state.get("user_message") or "").strip() or _DEFAULT_QUESTION.get(intent, _DEFAULT_QUESTION["analyze"])
 
     nodes = list(state.get("executed_nodes") or [])
     nodes.append("chat_summary_node")
@@ -470,14 +505,18 @@ def chat_summary_node(state: MedihanState) -> Dict[str, Any]:
 def premium_hospital_node(state: MedihanState) -> Dict[str, Any]:
     """서류·판정에서 도출된 진료과와 사용자가 지정한 지역으로 병원을 검색한다."""
     depts = state.get("recommended_departments") or []
-    location = (state.get("location") or "").strip()
-    raw = recommend_specialist_hospitals_tool.invoke({"departments_csv": ",".join(depts), "location": location})
-    parsed = json.loads(raw)
+    location = (state.get("location") or "").strip() or _extract_region(state.get("user_message", ""))
+    parsed = _safe_tool(
+        recommend_specialist_hospitals_tool,
+        {"departments_csv": ",".join(depts), "location": location},
+        {"hospitals": [], "notice": "병원 검색 중 오류가 발생했습니다."},
+    )
 
     nodes = list(state.get("executed_nodes") or [])
     nodes.append("premium_hospital_node")
 
     return {
+        "location": location,
         "hospitals": parsed.get("hospitals", []),
         "hospital_notice": parsed.get("notice", ""),
         "open_right_panel": True,
@@ -489,13 +528,15 @@ def premium_hospital_node(state: MedihanState) -> Dict[str, Any]:
 def premium_report_node(state: MedihanState) -> Dict[str, Any]:
     """Word(.docx), PDF(.pdf), Image(.png) 다중 포맷 보고서를 생성한다."""
     payload = {
+        "document_text": state.get("safe_text", ""),
         "evaluations": state.get("evaluations", []),
+        "recommended_departments": state.get("recommended_departments", []),
+        "chat_history": [*(state.get("chat_history") or []), {"role": "user", "content": state.get("user_message", "")}],
         "summary_text": state.get("assistant_reply", ""),
         "rag_sources": state.get("rag_sources", []),
         "hospitals": state.get("hospitals", []),
     }
-    raw = generate_multi_format_report_tool.invoke({"report_payload_json": json.dumps(payload, ensure_ascii=False)})
-    files = json.loads(raw)
+    files = _safe_tool(generate_multi_format_report_tool, {"report_payload_json": json.dumps(payload, ensure_ascii=False)}, {})
 
     nodes = list(state.get("executed_nodes") or [])
     nodes.append("premium_report_node")
@@ -511,13 +552,15 @@ def premium_report_node(state: MedihanState) -> Dict[str, Any]:
 def _route_after_rag(state: MedihanState) -> str:
     # 서류에서 확진검사 대상이 판정되면 분석 단계에서 지원 제도도 함께 조회한다
     intent = state.get("intent")
+    if intent == "hospital_recommend":
+        return "premium_hospital_node"
     if intent == "policy_search" or (intent == "analyze" and state.get("confirm_exam_eligible")):
         return "policy_search_node"
     return "chat_summary_node"
 
 
 def _route_after_chat(state: MedihanState) -> str:
-    return {"export_report": "premium_report_node", "hospital_recommend": "premium_hospital_node"}.get(state.get("intent"), END)
+    return "premium_report_node" if state.get("intent") == "export_report" else END
 
 
 def build_medihan_graph():
@@ -539,20 +582,20 @@ def build_medihan_graph():
         _route_after_rag,
         {
             "policy_search_node": "policy_search_node",
+            "premium_hospital_node": "premium_hospital_node",
             "chat_summary_node": "chat_summary_node",
         },
     )
     graph.add_edge("policy_search_node", "chat_summary_node")
+    graph.add_edge("premium_hospital_node", "chat_summary_node")
     graph.add_conditional_edges(
         "chat_summary_node",
         _route_after_chat,
         {
-            "premium_hospital_node": "premium_hospital_node",
             "premium_report_node": "premium_report_node",
             END: END,
         },
     )
-    graph.add_edge("premium_hospital_node", END)
     graph.add_edge("premium_report_node", END)
 
     return graph.compile()
