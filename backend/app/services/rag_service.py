@@ -160,6 +160,8 @@ class ProductionMedicalRAG:
         )
         self._last_signature: str = ""
         self._active_mode: str = "local"
+        self._openai_unavailable = False  # OpenAI 임베딩이 실패하면 키가 바뀔 때까지 로컬 임베딩을 쓴다
+        self._failed_key = ""
 
     def _kb_signature(self) -> str:
         return "|".join(f"{p.name}:{_file_signature(p)}" for p in knowledge_pdf_files())
@@ -173,7 +175,9 @@ class ProductionMedicalRAG:
 
     def _get_store(self, api_key: str = "") -> Tuple[Chroma, bool]:
         clean_key = (api_key or os.getenv("OPENAI_API_KEY") or "").strip()
-        if clean_key:
+        if clean_key != self._failed_key:
+            self._openai_unavailable = False
+        if clean_key and not self._openai_unavailable:
             try:
                 store = Chroma(
                     collection_name=OPENAI_COLLECTION,
@@ -215,6 +219,8 @@ class ProductionMedicalRAG:
             except Exception:
                 # OpenAI 임베딩 실패(예: 잘못된 키) 시 로컬 컬렉션으로 자동 폴백
                 if is_openai:
+                    self._openai_unavailable = True
+                    self._failed_key = (api_key or os.getenv("OPENAI_API_KEY") or "").strip()
                     store = self._local_store()
                     if self._count(store) == 0:
                         store.add_documents(chunks, ids=ids)

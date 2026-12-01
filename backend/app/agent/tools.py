@@ -4,39 +4,17 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Dict, List
 
-from duckduckgo_search import DDGS
 from langchain_core.tools import tool
 
 from app.services.document_facts import compute_document_facts
 from app.services.glossary_lookup import lookup_glossary
 from app.services.health_criteria import evaluate_metrics
-from app.services.hospital_search import (
-    HospitalSearchError,
-    search_hospitals,
-)
+from app.services.hospital_search import search_hospitals
 from app.services.kcd_lookup import lookup_kcd_codes
 from app.services.rag_service import RAG_SERVICE
 from app.services.report_exporter import generate_reports_bundle
-
-
-def _run_web_search(query: str, max_results: int = 4) -> List[Dict[str, str]]:
-    """DuckDuckGo를 통해 실시간 인터넷 검색을 수행하고 실패 시 빈 리스트를 반환한다."""
-    try:
-        results: List[Dict[str, str]] = []
-        with DDGS() as ddgs:
-            for r in ddgs.text(query, region="kr-kr", safesearch="moderate", max_results=max_results):
-                results.append(
-                    {
-                        "title": str(r.get("title", "")),
-                        "snippet": str(r.get("body", "")),
-                        "url": str(r.get("href", "")),
-                    }
-                )
-        return results
-    except Exception:
-        return []
+from app.services.web_search import web_search
 
 
 @tool
@@ -77,47 +55,23 @@ def search_public_health_policy_tool(query: str) -> str:
     """국가건강검진 제도, 확진검사 비용 지원 등 정부·검진 지원 제도를 문서 검색 및 인터넷 검색으로 조회합니다."""
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     rag_policies = RAG_SERVICE.search(query=query, category="정부정책", top_k=2, api_key=api_key)
-    web_hits = _run_web_search(f"국민건강보험공단 국가건강검진 {query} 지원 정책", max_results=3)
+    web_hits = [
+        {"title": r["title"], "snippet": r["body"], "url": r["href"]}
+        for r in web_search(f"국민건강보험공단 국가건강검진 {query} 지원 정책", max_results=3)
+    ]
     return json.dumps({"rag_policies": rag_policies, "web_results": web_hits}, ensure_ascii=False)
 
 
 @tool
-def recommend_specialist_hospitals_tool(
-    departments_csv: str,
-    location: str,
-) -> str:
-    """지역명과 진료과를 이용해 DuckDuckGo에서 병원 관련 인터넷 검색을 수행합니다."""
+def recommend_specialist_hospitals_tool(departments_csv: str, location: str) -> str:
+    """지역명과 진료과로 병원 관련 웹 검색 결과를 조회합니다."""
+    departments = [d.strip() for d in departments_csv.split(",") if d.strip()]
+    return json.dumps(search_hospitals(departments, location, limit=6), ensure_ascii=False)
 
-    departments = [
-        dept.strip()
-        for dept in departments_csv.split(",")
-        if dept.strip()
-    ]
-
-    try:
-        result = search_hospitals(
-            departments=departments,
-            location=location,
-            limit=6,
-        )
-
-    except HospitalSearchError as exc:
-        result = {
-            "location": location,
-            "recommended_departments": departments,
-            "hospitals": [],
-            "notice": str(exc),
-            "provider": "duckduckgo",
-        }
-
-    return json.dumps(
-        result,
-        ensure_ascii=False,
-    )
 
 @tool
 def generate_multi_format_report_tool(report_payload_json: str) -> str:
-    """분석 결과, 참고 의학 기준, 대화 요약을 Word(.docx), PDF(.pdf), 이미지(.png) 보고서로 저장합니다."""
+    """서류 원문·판정·근거·대화를 LLM이 종합해 작성한 보고서를 Word(.docx), PDF(.pdf), 이미지(.png)로 저장합니다."""
     payload = json.loads(report_payload_json)
     files = generate_reports_bundle(payload, formats=["docx", "pdf", "png"])
     return json.dumps(files, ensure_ascii=False)

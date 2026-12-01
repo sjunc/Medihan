@@ -17,17 +17,9 @@ from pydantic import BaseModel, Field
 
 from app.agent.graph import MEDIHAN_GRAPH
 from app.config import DEFAULT_OPENAI_MODEL
-
 from app.services.download_links import cleanup_report_files, verify_download_token
-
-from app.services.hospital_search import (
-    HospitalSearchError,
-    search_hospitals as search_web_hospitals,
-)
-
 from app.services.health_criteria import evaluate_metrics
-from app.services.hospital_search import HospitalSearchError
-from app.services.hospital_search import search_hospitals as search_kakao_hospitals
+from app.services.hospital_search import search_hospitals as search_web_hospitals
 from app.services.ocr_masking import process_document
 from app.services.rag_service import RAG_SERVICE
 from app.services.report_exporter import REPORTS_DIR, generate_reports_bundle
@@ -92,6 +84,9 @@ class ChatRequest(BaseModel):
 class ExportRequest(BaseModel):
     metrics: Dict[str, Any] = Field(default_factory=dict)
     gender: str = "unknown"
+    document_text: str = ""
+    chat_history: List[Dict[str, str]] = Field(default_factory=list)
+    recommended_departments: List[str] = Field(default_factory=list)
     summary_text: str = ""
     rag_sources: List[Dict[str, Any]] = Field(default_factory=list)
     hospitals: List[Dict[str, Any]] = Field(default_factory=list)
@@ -101,11 +96,6 @@ class ExportRequest(BaseModel):
 class HospitalRequest(BaseModel):
     departments: List[str] = []
     location: str = ""
-
-    latitude: Optional[float] = None
-    longitude: Optional[float] = None
-
-    radius: int = 5000
 
 def _mask_key_preview(key: str) -> str:
     if not key:
@@ -272,21 +262,9 @@ def run_chat(req: ChatRequest) -> Dict[str, Any]:
 
 
 @app.post("/api/hospitals")
-def search_hospitals(
-    req: HospitalRequest,
-) -> Dict[str, Any]:
+def search_hospitals(req: HospitalRequest) -> Dict[str, Any]:
+    return search_web_hospitals(req.departments, req.location)
 
-    try:
-        return search_web_hospitals(
-            departments=req.departments,
-            location=req.location,
-        )
-
-    except HospitalSearchError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail=str(exc),
-        ) from exc
 
 @app.post("/api/export")
 def export_reports(req: ExportRequest) -> Dict[str, Any]:
@@ -295,12 +273,16 @@ def export_reports(req: ExportRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="지원하지 않는 보고서 형식입니다.")
     eval_res = evaluate_metrics(req.metrics, gender=req.gender)
     payload = {
+        "document_text": req.document_text,
         "evaluations": eval_res.get("evaluations", []),
+        "recommended_departments": req.recommended_departments or eval_res.get("recommended_departments", []),
+        "chat_history": req.chat_history,
         "summary_text": req.summary_text,
         "rag_sources": req.rag_sources,
         "hospitals": req.hospitals,
     }
-    files = generate_reports_bundle(payload, formats=req.formats)
+    api_key = RUNTIME_CONFIG.get("openai_api_key") or os.getenv("OPENAI_API_KEY", "").strip()
+    files = generate_reports_bundle(payload, formats=req.formats, api_key=api_key)
     return {"files": files}
 
 

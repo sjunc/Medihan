@@ -10,7 +10,6 @@ import logging
 import os
 import re
 import time
-from functools import lru_cache
 from urllib.parse import parse_qs, urlsplit
 
 from app.services.government_health_info import CATALOG
@@ -105,10 +104,40 @@ def _score(
     return score
 
 
-@lru_cache(maxsize=64)
-def _fetch_cached(content_id: str, bucket: int) -> dict:
-    """한 시간 동안만 메모리에 공식 본문을 보유한다."""
-    return fetch_kdca_content(content_id)
+_CACHE_TTL_SECONDS = 3600
+_FAILURE_LIMIT = 3
+_COOLDOWN_SECONDS = 300
+_cache: dict[str, tuple[float, dict]] = {}
+_failures = 0
+_blocked_until = 0.0
+
+
+def _fetch_cached(content_id: str) -> dict | None:
+    """성공한 응답만 1시간 캐시한다. 연속 실패하면 5분간 호출을 건너뛰어 서류 분석이 API 장애에 끌려가지 않게 한다."""
+    global _failures, _blocked_until
+
+    now = time.time()
+    cached = _cache.get(content_id)
+    if cached and now - cached[0] < _CACHE_TTL_SECONDS:
+        return cached[1]
+    if now < _blocked_until:
+        return None
+
+    try:
+        response = fetch_kdca_content(content_id)
+    except Exception as exc:
+        _failures += 1
+        if _failures >= _FAILURE_LIMIT:
+            _blocked_until = now + _COOLDOWN_SECONDS
+            _failures = 0
+        LOG.warning("KDCA 조회 실패(%s): %s", content_id, type(exc).__name__)
+        return None
+
+    _failures = 0
+    if response.get("code") == "S001":
+        _cache[content_id] = (now, response)
+        return response
+    return None
 
 
 def _section_excerpt(
@@ -142,7 +171,7 @@ def _section_excerpt(
         )
 
         parts.append(piece)
-        remaining -= len(piece)
+        remaining -= len(piece) + 2  # 조각 사이 구분자('\n\n')
 
     return "\n\n".join(parts)
 
@@ -230,35 +259,12 @@ def retrieve_kdca_sources(
             "mode": "link_only",
         }
 
-        if allow_body and content_id:
-            try:
-                response = _fetch_cached(
-                    content_id,
-                    int(time.time() // 3600),
-                )
-
-                if response.get("code") == "S001":
-                    body = _section_excerpt(
-                        response.get("sections")
-                    )
-
-                    if body:
-                        source["title"] = (
-                            response.get("title")
-                            or source["title"]
-                        )
-                        source["content"] = body
-                        source["mode"] = (
-                            "official_excerpt"
-                        )
-
-            except Exception as exc:
-                # KDCA 장애로 의료문서 분석 전체가
-                # 중단되지 않도록 공식 링크로 대체한다.
-                LOG.warning(
-                    "KDCA retrieval failed: %s",
-                    type(exc).__name__,
-                )
+        response = _fetch_cached(content_id) if allow_body and content_id else None
+        body = _section_excerpt(response.get("sections")) if response else ""
+        if body:
+            source["title"] = response.get("title") or source["title"]
+            source["content"] = body
+            source["mode"] = "official_excerpt"
 
         results.append(source)
 

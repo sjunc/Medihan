@@ -74,6 +74,10 @@ export default function App() {
   const [preprocessResult, setPreprocessResult] = useState(null)
   const [viewMode, setViewMode] = useState('masked')
   const [preprocessing, setPreprocessing] = useState(false)
+
+  // 현재 실행 중인 처리 모드('automatic' | 'manual').
+  // 로딩 표시를 실행한 버튼 쪽에만 보여 주기 위해 사용한다.
+  const [preprocessMode, setPreprocessMode] = useState(null)
   const [zoomImageOpen, setZoomImageOpen] = useState(false)
   const [remaskRequestToken, setRemaskRequestToken] = useState(0)
 
@@ -208,6 +212,7 @@ export default function App() {
     }
 
     setPreprocessing(true)
+    setPreprocessMode(mode)
     setErrorBanner('')
     resetDocumentResults()
 
@@ -275,6 +280,7 @@ export default function App() {
       )
     } finally {
       setPreprocessing(false)
+      setPreprocessMode(null)
     }
   }
 
@@ -443,6 +449,11 @@ export default function App() {
         body: JSON.stringify({
           metrics: preprocessResult?.metrics || {},
           gender: preprocessResult?.gender || 'unknown',
+          document_text: preprocessResult?.safe_text || '',
+          chat_history: messages
+            .filter((m) => m.id !== 'welcome')
+            .map((m) => ({ role: m.role, content: m.content })),
+          recommended_departments: recommendedDepts,
           summary_text: latestSummary,
           rag_sources: latestRagSources,
           hospitals,
@@ -674,7 +685,7 @@ export default function App() {
                 }}
                 className="flex items-center justify-center gap-1.5 rounded-lg bg-sky-700 px-3 py-2.5 text-xs font-semibold text-white hover:bg-sky-800 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                {preprocessing ? (
+                {preprocessing && preprocessMode === 'automatic' ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <ShieldCheck className="h-4 w-4" />
@@ -698,7 +709,11 @@ export default function App() {
                 }}
                 className="flex items-center justify-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2.5 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                <FileImage className="h-4 w-4" />
+                {preprocessing && preprocessMode === 'manual' ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <FileImage className="h-4 w-4" />
+                )}
                 수동 마스킹
               </button>
 
@@ -723,6 +738,7 @@ export default function App() {
             <DocumentResultViewer
               result={preprocessResult}
               loading={preprocessing}
+              loadingMode={preprocessMode}
               viewMode={viewMode}
               onChangeViewMode={setViewMode}
               zoomOpen={zoomImageOpen}

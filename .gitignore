@@ -15,3 +15,6 @@ backend/generated_reports/*
 # 지식베이스 문서(pdf, md, txt, xlsx)와 벡터 DB는 저장소에서 제외하고 폴더만 유지
 backend/knowledge_base/*
 !backend/knowledge_base/.gitkeep
+
+# 라이브 테스트용 실제 서류 이미지(개인정보 포함 가능). 로컬에서만 사용하고 저장소에는 올리지 않는다.
+backend/tests/live_assets/

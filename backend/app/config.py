@@ -16,6 +16,7 @@ _SYSTEM_FONT_PATHS = [
     "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "C:/Windows/Fonts/malgun.ttf",
+    "C:/Windows/Fonts/NanumGothic.ttf",
 ]
 
 

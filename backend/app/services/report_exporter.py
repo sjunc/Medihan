@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import textwrap
 from datetime import datetime
 from pathlib import Path
@@ -18,25 +19,29 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from app.config import first_existing_font
+from app.config import first_existing_font, korean_font_candidates
+from app.services.report_writer import ReportContent, write_report
 
+logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parents[2]
 REPORTS_DIR = BASE_DIR / "generated_reports"
 
 
 def _register_pdf_font() -> str:
-    """ReportLab에 한글 TTF 폰트를 등록하고 폰트 이름을 반환한다."""
+    """ReportLab이 실제로 열 수 있는 한글 폰트를 등록한다. 일부 시스템 폰트(AppleSDGothicNeo.ttc 등)는 열 수 없어 다음 후보로 넘어간다."""
     font_name = "MedihanGothic"
     if font_name in pdfmetrics.getRegisteredFontNames():
         return font_name
 
-    font_path = first_existing_font()
-    if font_path:
+    for font_path in korean_font_candidates():
+        if not Path(font_path).exists():
+            continue
         try:
-            pdfmetrics.registerFont(TTFont(font_name, font_path, subfontIndex=0) if font_path.lower().endswith(".ttc") else TTFont(font_name, font_path))
+            pdfmetrics.registerFont(TTFont(font_name, font_path))
             return font_name
         except Exception:
-            pass
+            continue
+    logger.warning("PDF용 한글 폰트를 찾지 못해 기본 폰트를 사용합니다. MEDIHAN_FONT_PATH에 TTF 폰트를 지정하세요.")
     return "Helvetica"
 
 
@@ -50,185 +55,153 @@ def _load_pil_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def generate_word_report(payload: Dict[str, Any], out_path: Path) -> Path:
-    """Word(.docx) 형식의 의료 서류 해설 보고서를 생성한다."""
-    doc = Document()
+def _evaluation_rows(evaluations: List[Dict[str, Any]]) -> List[List[str]]:
+    return [
+        [
+            str(ev.get("item", "")),
+            f"{ev.get('value', '')} {ev.get('unit', '')}".strip(),
+            str(ev.get("reference", "")),
+            str(ev.get("status", "")),
+            str(ev.get("department", "-")),
+        ]
+        for ev in evaluations
+    ]
 
-    normal_style = doc.styles["Normal"]
+
+def _fallback_content(payload: Dict[str, Any]) -> ReportContent:
+    """LLM을 쓸 수 없을 때 대화 답변과 조회된 판정으로 만든 기본 내용이다."""
+    lines = [ln.replace("**", "").lstrip("#- ").strip() for ln in str(payload.get("summary_text", "")).splitlines()]
+    return ReportContent(
+        document_type="의료 서류",
+        headline="AI 보고서 작성을 사용할 수 없어 대화 내용과 판정 결과를 그대로 정리했습니다.",
+        summary=[ln for ln in lines if ln][:12],
+    )
+
+
+def _hospital_lines(hospitals: List[Dict[str, Any]]) -> List[str]:
+    return [
+        f"[{h.get('department', '')}] {h.get('title') or h.get('name', '')}"
+        + (f" - {h['url']}" if h.get("url") else "")
+        for h in hospitals
+    ]
+
+
+def generate_word_report(payload: Dict[str, Any], content: ReportContent, out_path: Path) -> Path:
+    """Word(.docx) 보고서를 만든다."""
+    doc = Document()
+    normal = doc.styles["Normal"]
     font_path = first_existing_font()
     if font_path:
-        normal_style.font.name = Path(font_path).stem
-    normal_style.font.size = Pt(10.5)
+        normal.font.name = Path(font_path).stem
+    normal.font.size = Pt(10.5)
 
     title = doc.add_heading("메디한(Medihan) 의료 서류 해설 리포트", level=0)
     for run in title.runs:
         run.font.color.rgb = RGBColor(15, 76, 129)
-
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     meta = doc.add_paragraph()
-    meta.add_run(f"생성 일시: {now_str}\n").bold = True
-    meta.add_run("개인정보 보호: 비식별 처리 완료 (민감정보 미포함)")
+    meta.add_run(f"{content.document_type} | 생성 일시: {datetime.now():%Y-%m-%d %H:%M}\n").bold = True
+    meta.add_run("개인정보는 가려진 상태로 작성되었습니다.")
 
-    doc.add_heading("1. 검진 수치 판정 결과", level=1)
-    evaluations: List[Dict[str, Any]] = payload.get("evaluations", [])
+    doc.add_heading("한눈에 보기", level=1)
+    doc.add_paragraph(content.headline).runs[0].bold = True
+    for line in content.summary:
+        doc.add_paragraph(line, style="List Bullet")
+
+    evaluations = payload.get("evaluations") or []
     if evaluations:
+        doc.add_heading("검진 수치 판정", level=1)
         table = doc.add_table(rows=1, cols=5)
         table.style = "Table Grid"
-        headers = ["검사항목", "측정 수치", "참고치", "판정", "권고 진료과"]
-        for i, h in enumerate(headers):
-            cell = table.rows[0].cells[i]
-            cell.text = h
-            for p in cell.paragraphs:
-                for r in p.runs:
-                    r.bold = True
+        for cell, head in zip(table.rows[0].cells, ["검사항목", "측정 수치", "참고치", "판정", "권고 진료과"]):
+            cell.text = head
+            cell.paragraphs[0].runs[0].bold = True
+        for row in _evaluation_rows(evaluations):
+            for cell, value in zip(table.add_row().cells, row):
+                cell.text = value
 
-        for ev in evaluations:
-            row = table.add_row().cells
-            row[0].text = str(ev.get("item", ""))
-            row[1].text = f"{ev.get('value', '')} {ev.get('unit', '')}".strip()
-            row[2].text = str(ev.get("reference", ""))
-            row[3].text = str(ev.get("status", ""))
-            row[4].text = str(ev.get("department", "-"))
-    else:
-        doc.add_paragraph("이 서류에서 판정 가능한 검진 수치가 확인되지 않았습니다.")
+    if content.key_findings:
+        doc.add_heading("주요 결과 해설", level=1)
+        for f in content.key_findings:
+            para = doc.add_paragraph(style="List Bullet")
+            para.add_run(f"{f.item} {f.value} {('· ' + f.status) if f.status else ''}".strip()).bold = True
+            doc.add_paragraph(f.explanation)
 
-    doc.add_heading("2. 서류 해설", level=1)
-    summary_text = str(payload.get("summary_text", ""))
-    for line in summary_text.splitlines():
-        clean = line.replace("**", "").strip()
-        if clean:
-            doc.add_paragraph(clean)
+    if content.terms:
+        doc.add_heading("병명·약 설명", level=1)
+        for t in content.terms:
+            para = doc.add_paragraph(style="List Bullet")
+            para.add_run(f"[{t.kind}] {t.term}: ").bold = True
+            para.add_run(t.meaning)
 
-    rag_sources: List[Dict[str, Any]] = payload.get("rag_sources", [])
-    if rag_sources:
-        doc.add_heading("3. 참고 근거 자료", level=1)
-        for src in rag_sources:
-            p = doc.add_paragraph(style="List Bullet")
-            p.add_run(f"{src.get('title', '')} ").bold = True
-            p.add_run(f"({src.get('source', '')})")
+    if content.qa_highlights:
+        doc.add_heading("질문과 답변 정리", level=1)
+        for line in content.qa_highlights:
+            doc.add_paragraph(line, style="List Bullet")
 
-    hospitals: List[Dict[str, Any]] = payload.get("hospitals", [])
+    for heading, items in (("앞으로 할 일", content.next_steps), ("진료 때 물어볼 질문", content.questions_for_doctor)):
+        if items:
+            doc.add_heading(heading, level=1)
+            for line in items:
+                doc.add_paragraph(line, style="List Bullet")
 
+    sources = payload.get("rag_sources") or []
+    if sources:
+        doc.add_heading("참고 근거 자료", level=1)
+        for src in sources:
+            para = doc.add_paragraph(style="List Bullet")
+            para.add_run(f"{src.get('title', '')} ").bold = True
+            para.add_run(f"({src.get('source', '')})")
+
+    hospitals = payload.get("hospitals") or []
     if hospitals:
-        doc.add_heading("4. 병원 관련 인터넷 검색 결과", level=1)
+        doc.add_heading("병원 관련 인터넷 검색 결과", level=1)
+        doc.add_paragraph("인터넷 검색 결과이며 의료기관의 진료 가능 여부를 보증하지 않습니다.")
+        for line in _hospital_lines(hospitals):
+            doc.add_paragraph(line, style="List Bullet")
 
-        doc.add_paragraph(
-            "인터넷 검색 결과이며 의료기관의 "
-            "진료 가능 여부를 보증하지 않습니다."
-        )
-
-        for hosp in hospitals:
-            title = hosp.get("title") or hosp.get("name", "")
-
-            p = doc.add_paragraph(style="List Bullet")
-
-            p.add_run(
-                f"[{hosp.get('department', '')}] {title}"
-            ).bold = True
-
-            if hosp.get("snippet"):
-                doc.add_paragraph(hosp["snippet"])
-
-            if hosp.get("source"):
-                doc.add_paragraph(
-                    f"출처: {hosp['source']}"
-                )
-
-            if hosp.get("url"):
-                doc.add_paragraph(
-                    f"원문: {hosp['url']}"
-                )
-
-    doc.add_paragraph("\n※ 본 보고서는 이해를 돕기 위한 참고 자료이며 원본 서류와 담당 의사의 설명이 우선입니다.").italic = True
+    doc.add_paragraph("\n※ 본 보고서는 이해를 돕기 위한 참고 자료이며 원본 서류와 담당 의사의 설명이 우선입니다.").runs[0].italic = True
     doc.save(str(out_path))
     return out_path
 
 
-def generate_pdf_report(payload: Dict[str, Any], out_path: Path) -> Path:
-    """PDF(.pdf) 형식의 의료 서류 해설 보고서를 생성한다."""
-    font_name = _register_pdf_font()
-    doc = SimpleDocTemplate(
-        str(out_path),
-        pagesize=A4,
-        rightMargin=40,
-        leftMargin=40,
-        topMargin=44,
-        bottomMargin=40,
-    )
+def _pdf_styles(font_name: str) -> Dict[str, ParagraphStyle]:
+    base = getSampleStyleSheet()["Normal"]
 
-    base_styles = getSampleStyleSheet()
-    style_title = ParagraphStyle(
-        "MedihanTitle",
-        parent=base_styles["Normal"],
-        fontName=font_name,
-        fontSize=18,
-        leading=24,
-        textColor=colors.HexColor("#0F4C81"),
-        spaceAfter=10,
-    )
-    style_h2 = ParagraphStyle(
-        "MedihanH2",
-        parent=base_styles["Normal"],
-        fontName=font_name,
-        fontSize=13,
-        leading=18,
-        textColor=colors.HexColor("#0F4C81"),
-        spaceBefore=12,
-        spaceAfter=6,
-    )
-    style_body = ParagraphStyle(
-        "MedihanBody",
-        parent=base_styles["Normal"],
-        fontName=font_name,
-        fontSize=9.5,
-        leading=14.5,
-        textColor=colors.HexColor("#1E293B"),
-        spaceAfter=4,
-    )
-    style_cell = ParagraphStyle(
-        "MedihanCell",
-        parent=base_styles["Normal"],
-        fontName=font_name,
-        fontSize=8.5,
-        leading=11.5,
-        textColor=colors.HexColor("#1E293B"),
-    )
+    def style(name: str, **kw: Any) -> ParagraphStyle:
+        return ParagraphStyle(name, parent=base, fontName=font_name, textColor=colors.HexColor(kw.pop("color", "#1E293B")), **kw)
 
-    story: List[Any] = []
-    story.append(Paragraph("메디한(Medihan) 의료 서류 해설 리포트", style_title))
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    story.append(
-        Paragraph(
-            f"생성 일시: {now_str}  |  개인정보 보호: 민감정보 비식별 처리 완료",
-            style_body,
-        )
-    )
-    story.append(Spacer(1, 8))
+    return {
+        "title": style("MedihanTitle", fontSize=18, leading=24, color="#0F4C81", spaceAfter=6),
+        "h2": style("MedihanH2", fontSize=13, leading=18, color="#0F4C81", spaceBefore=12, spaceAfter=6),
+        "lead": style("MedihanLead", fontSize=11, leading=17, spaceAfter=6),
+        "body": style("MedihanBody", fontSize=9.5, leading=14.5, spaceAfter=4),
+        "cell": style("MedihanCell", fontSize=8.5, leading=11.5),
+    }
 
-    story.append(Paragraph("1. 검진 수치 판정 결과", style_h2))
-    evaluations: List[Dict[str, Any]] = payload.get("evaluations", [])
+
+def generate_pdf_report(payload: Dict[str, Any], content: ReportContent, out_path: Path) -> Path:
+    """PDF(.pdf) 보고서를 만든다."""
+    st = _pdf_styles(_register_pdf_font())
+    doc = SimpleDocTemplate(str(out_path), pagesize=A4, rightMargin=40, leftMargin=40, topMargin=44, bottomMargin=40)
+
+    def para(text: str, style: str = "body", bullet: bool = False) -> Paragraph:
+        return Paragraph(("• " if bullet else "") + escape(text), st[style])
+
+    story: List[Any] = [
+        para("메디한(Medihan) 의료 서류 해설 리포트", "title"),
+        para(f"{content.document_type} | 생성 일시: {datetime.now():%Y-%m-%d %H:%M} | 개인정보는 가려진 상태입니다."),
+        Spacer(1, 6),
+        para("한눈에 보기", "h2"),
+        para(content.headline, "lead"),
+        *[para(line, bullet=True) for line in content.summary],
+    ]
+
+    evaluations = payload.get("evaluations") or []
     if evaluations:
-        table_data = [
-            [
-                Paragraph("검사항목", style_cell),
-                Paragraph("측정값", style_cell),
-                Paragraph("참고치", style_cell),
-                Paragraph("판정", style_cell),
-                Paragraph("권고 진료과", style_cell),
-            ]
-        ]
-        for ev in evaluations:
-            table_data.append(
-                [
-                    Paragraph(str(ev.get("item", "")), style_cell),
-                    Paragraph(f"{ev.get('value', '')} {ev.get('unit', '')}", style_cell),
-                    Paragraph(str(ev.get("reference", "")), style_cell),
-                    Paragraph(str(ev.get("status", "")), style_cell),
-                    Paragraph(str(ev.get("department", "-")), style_cell),
-                ]
-            )
-        tbl = Table(table_data, colWidths=[125, 95, 115, 80, 95])
-        tbl.setStyle(
+        story.append(para("검진 수치 판정", "h2"))
+        rows = [["검사항목", "측정값", "참고치", "판정", "권고 진료과"]] + _evaluation_rows(evaluations)
+        table = Table([[Paragraph(escape(c), st["cell"]) for c in row] for row in rows], colWidths=[125, 95, 115, 80, 95])
+        table.setStyle(
             TableStyle(
                 [
                     ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E8F0F8")),
@@ -239,183 +212,114 @@ def generate_pdf_report(payload: Dict[str, Any], out_path: Path) -> Path:
                 ]
             )
         )
-        story.append(tbl)
-    else:
-        story.append(Paragraph("이 서류에서 판정 가능한 검진 수치가 확인되지 않았습니다.", style_body))
+        story.append(table)
 
-    story.append(Paragraph("2. 서류 해설", style_h2))
-    summary_text = str(payload.get("summary_text", ""))
-    for line in summary_text.splitlines():
-        safe_line = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("**", "").strip()
-        if safe_line:
-            story.append(Paragraph(safe_line, style_body))
+    if content.key_findings:
+        story.append(para("주요 결과 해설", "h2"))
+        for f in content.key_findings:
+            story.append(para(f"{f.item} {f.value} {('· ' + f.status) if f.status else ''}".strip(), bullet=True))
+            story.append(para(f.explanation))
 
-    rag_sources: List[Dict[str, Any]] = payload.get("rag_sources", [])
-    if rag_sources:
-        story.append(Paragraph("3. 참고 근거 자료", style_h2))
-        for src in rag_sources:
-            t = f"• {src.get('title', '')} ({src.get('source', '')})".replace("&", "&amp;")
-            story.append(Paragraph(t, style_body))
+    if content.terms:
+        story.append(para("병명·약 설명", "h2"))
+        story += [para(f"[{t.kind}] {t.term}: {t.meaning}", bullet=True) for t in content.terms]
 
-    hospitals: List[Dict[str, Any]] = payload.get("hospitals", [])
+    for heading, items in (
+        ("질문과 답변 정리", content.qa_highlights),
+        ("앞으로 할 일", content.next_steps),
+        ("진료 때 물어볼 질문", content.questions_for_doctor),
+    ):
+        if items:
+            story.append(para(heading, "h2"))
+            story += [para(line, bullet=True) for line in items]
 
+    sources = payload.get("rag_sources") or []
+    if sources:
+        story.append(para("참고 근거 자료", "h2"))
+        story += [para(f"{s.get('title', '')} ({s.get('source', '')})", bullet=True) for s in sources]
+
+    hospitals = payload.get("hospitals") or []
     if hospitals:
-        story.append(
-            Paragraph(
-                "4. 병원 관련 인터넷 검색 결과",
-                style_h2,
-            )
-        )
+        story.append(para("병원 관련 인터넷 검색 결과", "h2"))
+        story.append(para("인터넷 검색 결과이며 의료기관의 진료 가능 여부를 보증하지 않습니다."))
+        story += [para(line, bullet=True) for line in _hospital_lines(hospitals)]
 
-        story.append(
-            Paragraph(
-                "인터넷 검색 결과이며 의료기관의 "
-                "진료 가능 여부를 보증하지 않습니다.",
-                style_body,
-            )
-        )
-
-        for hosp in hospitals:
-            title = hosp.get("title") or hosp.get("name", "")
-
-            line = (
-                f"• [{hosp.get('department', '')}] "
-                f"{title}"
-            )
-
-            story.append(
-                Paragraph(
-                    escape(line),
-                    style_body,
-                )
-            )
-
-            if hosp.get("snippet"):
-                story.append(
-                    Paragraph(
-                        escape(str(hosp["snippet"])),
-                        style_body,
-                    )
-                )
-
-            if hosp.get("source"):
-                story.append(
-                    Paragraph(
-                        escape(f"출처: {hosp['source']}"),
-                        style_body,
-                    )
-                )
-
-            if hosp.get("url"):
-                story.append(
-                    Paragraph(
-                        escape(f"원문: {hosp['url']}"),
-                        style_body,
-                    )
-                )
-
-            story.append(Spacer(1, 6))
-
+    story.append(Spacer(1, 10))
+    story.append(para("※ 본 보고서는 이해를 돕기 위한 참고 자료이며 원본 서류와 담당 의사의 설명이 우선입니다."))
     doc.build(story)
     return out_path
 
 
-def generate_image_card_report(payload: Dict[str, Any], out_path: Path) -> Path:
-    """가족 공유 및 모바일 확인에 적합한 요약 카드 이미지(.png)를 생성한다."""
-    width, height = 1080, 1460
+_STATUS_COLORS = {
+    "high": ((254, 226, 226), (185, 28, 28)),
+    "warning": ((254, 243, 199), (180, 83, 9)),
+    "normal": ((220, 252, 231), (22, 101, 52)),
+}
+
+
+def generate_image_card_report(payload: Dict[str, Any], content: ReportContent, out_path: Path) -> Path:
+    """가족 공유용 요약 카드 이미지(.png)를 만든다."""
+    width, height = 1080, 1700
     img = Image.new("RGB", (width, height), (248, 250, 252))
     draw = ImageDraw.Draw(img)
+    f_title, f_sub, f_h2, f_body, f_small = (_load_pil_font(n) for n in (38, 22, 26, 22, 19))
 
-    f_title = _load_pil_font(38)
-    f_sub = _load_pil_font(22)
-    f_h2 = _load_pil_font(26)
-    f_body = _load_pil_font(21)
-    f_small = _load_pil_font(18)
-
-    # 헤더 배너
     draw.rectangle([(0, 0), (width, 165)], fill=(15, 76, 129))
     draw.text((54, 38), "메디한(Medihan) 서류 해설 한눈에 보기", fill=(255, 255, 255), font=f_title)
-    draw.text(
-        (54, 96),
-        f"생성일시: {datetime.now().strftime('%Y-%m-%d %H:%M')}   |   개인정보 안심 보호 완료",
-        fill=(186, 230, 253),
-        font=f_sub,
-    )
+    draw.text((54, 96), f"{content.document_type} | {datetime.now():%Y-%m-%d %H:%M}", fill=(186, 230, 253), font=f_sub)
 
-    # 1. 주요 수치 상태 카드
-    y = 200
-    draw.text((54, y), "1. 검진 수치 판정", fill=(15, 76, 129), font=f_h2)
-    y += 46
+    def block(y: int, heading: str, lines: List[str], limit: int, per_line: int = 40) -> int:
+        draw.text((54, y), heading, fill=(15, 76, 129), font=f_h2)
+        y += 44
+        shown = 0
+        for line in lines:
+            for wrapped in textwrap.wrap(line, width=per_line) or [""]:
+                if shown >= limit:
+                    return y
+                draw.text((78, y), wrapped, fill=(30, 41, 59), font=f_small)
+                y += 30
+                shown += 1
+            y += 6
+        return y
 
-    evaluations: List[Dict[str, Any]] = payload.get("evaluations", [])[:7]
-    if not evaluations:
-        draw.rectangle([(54, y), (width - 54, y + 80)], fill=(255, 255, 255), outline=(203, 213, 225), width=2)
-        draw.text((78, y + 26), "판정 가능한 검진 수치가 없는 서류입니다.", fill=(51, 65, 85), font=f_body)
-        y += 100
-    else:
+    y = block(195, "핵심 요약", [content.headline, *content.summary], limit=9)
+    y += 14
+
+    evaluations = (payload.get("evaluations") or [])[:6]
+    if evaluations:
+        draw.text((54, y), "검진 수치", fill=(15, 76, 129), font=f_h2)
+        y += 44
         for ev in evaluations:
-            status = str(ev.get("status", "정상"))
-            pill_bg = (220, 252, 231)
-            pill_fg = (22, 101, 52)
-            if "의심" in status or "위험" in status:
-                pill_bg = (254, 226, 226)
-                pill_fg = (185, 28, 28)
-            elif "경계" in status or "주의" in status or "과체중" in status:
-                pill_bg = (254, 243, 199)
-                pill_fg = (180, 83, 9)
+            bg, fg = _STATUS_COLORS.get(str(ev.get("severity")), _STATUS_COLORS["normal"])
+            draw.rounded_rectangle([(54, y), (width - 54, y + 66)], radius=14, fill=(255, 255, 255), outline=(226, 232, 240), width=2)
+            draw.text((80, y + 20), str(ev.get("item", "")), fill=(15, 23, 42), font=f_body)
+            draw.text((440, y + 20), f"{ev.get('value', '')} {ev.get('unit', '')}".strip(), fill=(30, 41, 59), font=f_body)
+            draw.rounded_rectangle([(740, y + 12), (1000, y + 54)], radius=12, fill=bg)
+            draw.text((762, y + 22), str(ev.get("status", ""))[:12], fill=fg, font=f_small)
+            y += 78
+        y += 10
 
-            draw.rounded_rectangle(
-                [(54, y), (width - 54, y + 74)],
-                radius=14,
-                fill=(255, 255, 255),
-                outline=(226, 232, 240),
-                width=2,
-            )
-            draw.text((80, y + 22), str(ev.get("item", "")), fill=(15, 23, 42), font=f_body)
-            val_text = f"{ev.get('value', '')} {ev.get('unit', '')}".strip()
-            draw.text((480, y + 22), val_text, fill=(30, 41, 59), font=f_body)
+    terms = [f"[{t.kind}] {t.term}: {t.meaning}" for t in content.terms[:4]]
+    if terms:
+        y = block(y, "병명·약", terms, limit=6)
+        y += 10
+    follow = content.next_steps[:3] or content.questions_for_doctor[:3]
+    if follow:
+        y = block(y, "앞으로 할 일", follow, limit=5)
 
-            draw.rounded_rectangle([(770, y + 14), (1000, y + 60)], radius=12, fill=pill_bg)
-            draw.text((795, y + 24), status, fill=pill_fg, font=f_small)
-            y += 86
-
-    # 2. 핵심 AI 요약
-    y += 16
-    draw.text((54, y), "2. 서류 해설 요약", fill=(15, 76, 129), font=f_h2)
-    y += 44
-    box_h = max(250, min(420, height - y - 130))
-    draw.rounded_rectangle([(54, y), (width - 54, y + box_h)], radius=16, fill=(255, 255, 255), outline=(203, 213, 225), width=2)
-
-    raw_summary = str(payload.get("summary_text", "")).replace("**", "").replace("#", "")
-    wrapped_lines: List[str] = []
-    for para in raw_summary.splitlines():
-        p = para.strip()
-        if not p:
-            continue
-        wrapped_lines.extend(textwrap.wrap(p, width=44))
-
-    ty = y + 24
-    for line in wrapped_lines[:11]:
-        if ty + 30 > y + box_h - 16:
-            break
-        draw.text((78, ty), line, fill=(30, 41, 59), font=f_small)
-        ty += 30
-
-    # 푸터
+    height = y + 130
+    img = img.crop((0, 0, width, height))
+    draw = ImageDraw.Draw(img)
     draw.rectangle([(0, height - 84), (width, height)], fill=(226, 232, 240))
-    draw.text(
-        (54, height - 54),
-        "메디한(Medihan) | 참고용 해설 · 원본 서류와 담당 의사의 설명이 우선입니다",
-        fill=(71, 85, 105),
-        font=f_small,
-    )
-
+    draw.text((54, height - 54), "메디한(Medihan) | 참고용 해설 · 원본 서류와 담당 의사의 설명이 우선입니다", fill=(71, 85, 105), font=f_small)
     img.save(out_path, format="PNG")
     return out_path
 
 
-def generate_reports_bundle(payload: Dict[str, Any], formats: List[str] | None = None) -> Dict[str, Dict[str, str]]:
-    """고유 파일명·만료되는 임시 다운로드 URL을 사용해 보고서를 생성한다."""
+def generate_reports_bundle(
+    payload: Dict[str, Any], formats: List[str] | None = None, api_key: str = ""
+) -> Dict[str, Dict[str, str]]:
+    """LLM이 보고서 내용을 작성한 뒤 형식별로 렌더링한다. 파일명은 고유하고 다운로드 URL은 만료된다."""
     from uuid import uuid4
 
     from app.services.download_links import cleanup_report_files, sign_download_url
@@ -425,10 +329,11 @@ def generate_reports_bundle(payload: Dict[str, Any], formats: List[str] | None =
     target_formats = formats if formats is not None else ["docx", "pdf", "png"]
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8]
 
+    content = write_report(payload, api_key=api_key) or _fallback_content(payload)
     results: Dict[str, Dict[str, str]] = {}
     if "docx" in target_formats:
         name = f"medihan_report_{stamp}.docx"
-        generate_word_report(payload, REPORTS_DIR / name)
+        generate_word_report(payload, content, REPORTS_DIR / name)
         results["docx"] = {
             "filename": name,
             "label": "Word 보고서 (.docx)",
@@ -437,7 +342,7 @@ def generate_reports_bundle(payload: Dict[str, Any], formats: List[str] | None =
 
     if "pdf" in target_formats:
         name = f"medihan_report_{stamp}.pdf"
-        generate_pdf_report(payload, REPORTS_DIR / name)
+        generate_pdf_report(payload, content, REPORTS_DIR / name)
         results["pdf"] = {
             "filename": name,
             "label": "PDF 결과지 (.pdf)",
@@ -446,7 +351,7 @@ def generate_reports_bundle(payload: Dict[str, Any], formats: List[str] | None =
 
     if "png" in target_formats:
         name = f"medihan_report_{stamp}.png"
-        generate_image_card_report(payload, REPORTS_DIR / name)
+        generate_image_card_report(payload, content, REPORTS_DIR / name)
         results["png"] = {
             "filename": name,
             "label": "요약 카드 이미지 (.png)",
